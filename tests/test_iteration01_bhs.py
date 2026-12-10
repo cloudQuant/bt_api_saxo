@@ -487,3 +487,120 @@ def test_bhs05_amend_lots_bounds_conditional_preservation_and_oco_indexing(
         fx_feed.disconnect()
         stk_feed.disconnect()
 
+
+def test_bhs06_ws_deleted_order_state_recursive_delta_merge_and_frame_size_guard() -> None:
+    """BHS-06: WS __meta_deleted keeps FX/filled state, deep-merges deltas, & caps payload_len."""
+    import struct
+    from decimal import Decimal
+
+    from bt_api_base.contracts.errors import MalformedPayloadError
+    from bt_api_base.contracts.models import OrderLifecycleStatus, OrderSide, OrderSnapshot
+
+    from bt_api_saxo.websocket import (
+        PAYLOAD_FORMAT_JSON,
+        SaxoMarketStream,
+        decode_saxo_ws_frames,
+        encode_saxo_ws_frame,
+    )
+
+    # 1. FX order initial snapshot -> partial fill delta (no Uic/AssetType) -> __meta_deleted
+    stream = SaxoMarketStream(
+        route="SAXO___FX",
+        account_id="saxo-sim",
+        max_frame_payload_bytes=2048,
+    )
+    stream.start(connect_network=False)
+    stream.subscribe(["orders", "quote:FxSpot:21"])
+    ord_ref = stream.reference_id_for_topic("orders")
+    quote_ref = stream.reference_id_for_topic("quote:FxSpot:21")
+    assert ord_ref is not None and quote_ref is not None
+
+    stream.ingest_binary_message(
+        encode_saxo_ws_frame(
+            message_id=1,
+            reference_id=ord_ref,
+            payload=[
+                {
+                    "OrderId": "7001",
+                    "Uic": 21,
+                    "AssetType": "FxSpot",
+                    "BuySell": "Sell",
+                    "OpenOrderType": "Limit",
+                    "Amount": 10000,
+                    "FilledAmount": 0,
+                    "Price": 1.085,
+                    "Status": "Working",
+                    "ExternalReference": "fx-ws-coid-1",
+                }
+            ],
+        )
+    )
+    # Partial delta frame updating FilledAmount without repeating Uic/AssetType
+    stream.ingest_binary_message(
+        encode_saxo_ws_frame(
+            message_id=2,
+            reference_id=ord_ref,
+            payload=[{"OrderId": "7001", "FilledAmount": 10000, "Status": "Filled"}],
+        )
+    )
+    # __meta_deleted frame removing 7001 + unseen 7002 on FX route
+    stream.ingest_binary_message(
+        encode_saxo_ws_frame(
+            message_id=3,
+            reference_id=ord_ref,
+            payload=[
+                {"OrderId": "7001", "__meta_deleted": True},
+                {"OrderId": "7002", "__meta_deleted": True},
+            ],
+        )
+    )
+    evs = [ev.payload for ev in stream.poll_events().events]
+    assert len(evs) == 4
+    del_7001 = evs[2]
+    del_7002 = evs[3]
+    assert isinstance(del_7001, OrderSnapshot)
+    assert del_7001.symbol == "FxSpot:21"
+    assert del_7001.quantity_unit == "base"
+    assert del_7001.side == OrderSide.SELL
+    assert del_7001.client_order_id == "fx-ws-coid-1"
+    assert del_7001.quantity == Decimal("10000")
+    assert del_7001.filled_quantity == Decimal("10000")
+    assert del_7001.status == OrderLifecycleStatus.FILLED
+
+    assert isinstance(del_7002, OrderSnapshot)
+    assert del_7002.symbol == "FxSpot:21"
+    assert del_7002.quantity_unit == "base"
+    assert del_7002.status == OrderLifecycleStatus.CANCELED
+
+    # 2. Recursive deep-merge preserves 2nd-level nested dicts without aliasing
+    snap1 = stream._merge_quote_delta_locked(
+        quote_ref,
+        {"Quote": {"Bid": 1.084, "Ask": 1.085, "PriceTypeBid": "Tradable"}},
+    )
+    snap2 = stream._merge_quote_delta_locked(
+        quote_ref,
+        {"Quote": {"Bid": 1.0842}},
+    )
+    assert snap1["Quote"]["Bid"] == 1.084
+    assert snap2["Quote"]["Bid"] == 1.0842
+    assert snap2["Quote"]["Ask"] == 1.085
+    assert snap2["Quote"]["PriceTypeBid"] == "Tradable"
+
+    # 3. Oversized payload_len header rejected immediately before buffer allocation
+    oversized_hdr = (
+        struct.pack("<QHB", 99, 0, 6)
+        + b"orders"
+        + struct.pack("<BI", PAYLOAD_FORMAT_JSON, 100 * 1024 * 1024)
+    )
+    with pytest.raises(MalformedPayloadError, match="max_frame_payload_bytes"):
+        decode_saxo_ws_frames(oversized_hdr)
+    big_json_frame = encode_saxo_ws_frame(
+        message_id=100,
+        reference_id=ord_ref,
+        payload={"pad": "x" * 3000},
+    )
+    with pytest.raises(MalformedPayloadError, match="max_frame_payload_bytes"):
+        stream.ingest_binary_message(big_json_frame)
+    stream.stop()
+
+

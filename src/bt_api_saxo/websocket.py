@@ -28,7 +28,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -50,6 +50,7 @@ from bt_api_base.contracts.models import (
     OrderSnapshot,
     OrderType,
     PositionSnapshot,
+    QuantityUnit,
     TickerSnapshot,
 )
 from bt_api_base.contracts.ports import MarketStreamPort
@@ -76,6 +77,7 @@ from bt_api_saxo.symbol_codec import (
 
 PAYLOAD_FORMAT_JSON = 0
 PAYLOAD_FORMAT_PROTOBUF = 1
+DEFAULT_MAX_WS_FRAME_PAYLOAD_BYTES = 16 * 1024 * 1024
 
 CONTROL_REF_HEARTBEAT = "_heartbeat"
 CONTROL_REF_DISCONNECT = "_disconnect"
@@ -85,6 +87,7 @@ __all__ = [
     "CONTROL_REF_DISCONNECT",
     "CONTROL_REF_HEARTBEAT",
     "CONTROL_REF_RESET_SUBSCRIPTIONS",
+    "DEFAULT_MAX_WS_FRAME_PAYLOAD_BYTES",
     "PAYLOAD_FORMAT_JSON",
     "PAYLOAD_FORMAT_PROTOBUF",
     "SaxoDecodedWsFrame",
@@ -92,6 +95,39 @@ __all__ = [
     "decode_saxo_ws_frames",
     "encode_saxo_ws_frame",
 ]
+
+
+def _deep_copy_json_value(val: Any) -> Any:
+    if isinstance(val, Mapping):
+        return {
+            str(k): _deep_copy_json_value(v)
+            for k, v in val.items()
+            if str(k) != "__meta_deleted"
+        }
+    if isinstance(val, list):
+        return [_deep_copy_json_value(item) for item in val]
+    return val
+
+
+def _deep_merge_dicts(base: Mapping[str, Any], delta: Mapping[str, Any]) -> dict[str, Any]:
+    """Pure recursive copy-on-write merge for Saxo streaming JSON delta payloads."""
+    merged: dict[str, Any] = {str(k): _deep_copy_json_value(v) for k, v in base.items()}
+    for raw_k, val in delta.items():
+        key = str(raw_k)
+        if key == "__meta_deleted":
+            continue
+        if isinstance(val, Mapping):
+            if val.get("__meta_deleted"):
+                merged.pop(key, None)
+                continue
+            existing = merged.get(key)
+            if isinstance(existing, Mapping):
+                merged[key] = _deep_merge_dicts(existing, val)
+            else:
+                merged[key] = _deep_copy_json_value(val)
+        else:
+            merged[key] = _deep_copy_json_value(val)
+    return merged
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,8 +172,14 @@ def encode_saxo_ws_frame(
     return header + ref_bytes + meta + body_bytes
 
 
-def decode_saxo_ws_frames(buffer: bytes | bytearray | memoryview) -> tuple[SaxoDecodedWsFrame, ...]:
+def decode_saxo_ws_frames(
+    buffer: bytes | bytearray | memoryview,
+    *,
+    max_frame_payload_bytes: int = DEFAULT_MAX_WS_FRAME_PAYLOAD_BYTES,
+) -> tuple[SaxoDecodedWsFrame, ...]:
     """Decode one or more concatenated Saxo binary WebSocket frames from a binary WS message."""
+    if max_frame_payload_bytes <= 0:
+        raise ContractError("[SAXO] max_frame_payload_bytes must be > 0")
     mv = memoryview(buffer)
     total = len(mv)
     offset = 0
@@ -162,6 +204,11 @@ def decode_saxo_ws_frames(buffer: bytes | bytearray | memoryview) -> tuple[SaxoD
 
         payload_fmt, payload_len = struct.unpack_from("<BI", mv, offset)
         offset += 5
+        if payload_len > max_frame_payload_bytes:
+            raise MalformedPayloadError(
+                f"[SAXO] WebSocket frame payload_len={payload_len} exceeds "
+                f"max_frame_payload_bytes={max_frame_payload_bytes}"
+            )
         if offset + payload_len > total:
             raise MalformedPayloadError(
                 f"[SAXO] Truncated WebSocket payload: expected {payload_len} bytes, "
@@ -204,13 +251,15 @@ class SaxoMarketStream(MarketStreamPort):
         context_id: str | None = None,
         custom_ws_url: str | None = None,
         max_queue_size: int = 4096,
+        max_frame_payload_bytes: int = DEFAULT_MAX_WS_FRAME_PAYLOAD_BYTES,
         subscription_sender: Callable[[str, str], None] | None = None,
         reauth_transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.route = str(route or "SAXO___STK").strip().upper()
         self.account_id = str(account_id or "saxo-sim").strip()
         market_type = self.route.split("___", 1)[1] if "___" in self.route else "STK"
-        self._codec = SaxoSymbolCodec("FX" if market_type == "FX" else "STK")
+        self._market_type = "FX" if market_type == "FX" else "STK"
+        self._codec = SaxoSymbolCodec(self._market_type)
         self._environment: SaxoEnvironment = parse_saxo_environment(str(environment))
         self._profile: SaxoEndpointProfile = resolve_endpoint_profile(
             self._environment, custom_ws_url=custom_ws_url
@@ -222,6 +271,7 @@ class SaxoMarketStream(MarketStreamPort):
             else f"btapi-{uuid.uuid4().hex[:12]}"
         )
         self._max_queue_size = max(16, int(max_queue_size))
+        self._max_frame_payload_bytes = max(1024, int(max_frame_payload_bytes))
         self._subscription_sender = subscription_sender
         self._reauth_transport = reauth_transport
 
@@ -240,6 +290,9 @@ class SaxoMarketStream(MarketStreamPort):
         self._disabled_refs: set[str] = set()
         self._pending_reset_refs: set[str] = set()
         self._quote_state_by_ref: dict[str, dict[str, Any]] = {}
+        self._ws_raw_orders_by_id: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._ws_orders_by_id: OrderedDict[str, OrderSnapshot] = OrderedDict()
+        self._max_tracked_ws_orders: int = 4096
         self._ws_app: Any = None
         self._ws_thread: threading.Thread | None = None
 
@@ -450,7 +503,10 @@ class SaxoMarketStream(MarketStreamPort):
         raw_bytes: bytes | bytearray | memoryview,
     ) -> tuple[SaxoDecodedWsFrame, ...]:
         """Decode binary WebSocket message, process control frames, and enqueue L0 envelopes."""
-        frames = decode_saxo_ws_frames(raw_bytes)
+        frames = decode_saxo_ws_frames(
+            raw_bytes,
+            max_frame_payload_bytes=self._max_frame_payload_bytes,
+        )
         with self._lock:
             for frame in frames:
                 self._last_message_id = frame.message_id
@@ -588,31 +644,35 @@ class SaxoMarketStream(MarketStreamPort):
         if topic == "orders":
             rows = data if isinstance(data, list) else ([data] if isinstance(data, Mapping) else [])
             for row in rows:
-                if not isinstance(row, Mapping) or row.get("__meta_deleted"):
-                    if isinstance(row, Mapping) and row.get("OrderId"):
-                        oid_del = str(row["OrderId"])
-                        del_snap = OrderSnapshot(
-                            route=self.route,
-                            account_id=self.account_id,
-                            symbol="Stock:211",
-                            order_id=oid_del,
-                            client_order_id=None,
-                            side=OrderSide.BUY,
-                            order_type=OrderType.LIMIT,
-                            status=OrderLifecycleStatus.CANCELED,
-                            quantity=Decimal("0"),
-                            filled_quantity=Decimal("0"),
-                            quantity_unit="shares",
-                            updated_at_utc=datetime.now(UTC),
-                        )
+                if not isinstance(row, Mapping):
+                    continue
+                oid_raw = str(row.get("OrderId") or "").strip()
+                if row.get("__meta_deleted"):
+                    if oid_raw:
+                        self._ws_raw_orders_by_id.pop(oid_raw, None)
+                        prev = self._ws_orders_by_id.pop(oid_raw, None)
+                        del_snap = self._build_deleted_ws_order_locked(oid_raw, row, prev)
                         self._enqueue_locked(
                             payload=del_snap,
-                            dedup_key=f"order_del:{oid_del}:{frame.message_id}",
+                            dedup_key=f"order_del:{oid_raw}:{frame.message_id}",
                             coalesceable=False,
                         )
                     continue
-                ord_snap = self._project_ws_order(row)
+                effective_row: Mapping[str, Any] = row
+                if oid_raw:
+                    prev_raw = self._ws_raw_orders_by_id.get(oid_raw, {})
+                    merged_raw = _deep_merge_dicts(prev_raw, row)
+                    self._ws_raw_orders_by_id[oid_raw] = merged_raw
+                    self._ws_raw_orders_by_id.move_to_end(oid_raw)
+                    while len(self._ws_raw_orders_by_id) > self._max_tracked_ws_orders:
+                        self._ws_raw_orders_by_id.popitem(last=False)
+                    effective_row = merged_raw
+                ord_snap = self._project_ws_order(effective_row)
                 if ord_snap is not None:
+                    self._ws_orders_by_id[ord_snap.order_id] = ord_snap
+                    self._ws_orders_by_id.move_to_end(ord_snap.order_id)
+                    while len(self._ws_orders_by_id) > self._max_tracked_ws_orders:
+                        self._ws_orders_by_id.popitem(last=False)
                     self._enqueue_locked(
                         payload=ord_snap,
                         dedup_key=f"order:{ord_snap.order_id}:{frame.message_id}",
@@ -633,19 +693,87 @@ class SaxoMarketStream(MarketStreamPort):
                         coalesceable=False,
                     )
 
+    def _build_deleted_ws_order_locked(
+        self,
+        oid_del: str,
+        row: Mapping[str, Any],
+        prev: OrderSnapshot | None,
+    ) -> OrderSnapshot:
+        st_raw = str(row.get("Status") or "").strip().upper()
+        if st_raw in {"FILLED", "FINALFILL"}:
+            del_status = OrderLifecycleStatus.FILLED
+        elif st_raw == "EXPIRED":
+            del_status = OrderLifecycleStatus.EXPIRED
+        elif st_raw == "REJECTED":
+            del_status = OrderLifecycleStatus.REJECTED
+        elif st_raw in {"CANCELLED", "CANCELED"}:
+            del_status = OrderLifecycleStatus.CANCELED
+        elif prev is not None and (
+            prev.status == OrderLifecycleStatus.FILLED
+            or (prev.quantity > Decimal("0") and prev.filled_quantity >= prev.quantity)
+        ):
+            del_status = OrderLifecycleStatus.FILLED
+        elif prev is not None and prev.status in {
+            OrderLifecycleStatus.EXPIRED,
+            OrderLifecycleStatus.REJECTED,
+        }:
+            del_status = prev.status
+        else:
+            del_status = OrderLifecycleStatus.CANCELED
+
+        if prev is not None:
+            return OrderSnapshot(
+                route=self.route,
+                account_id=self.account_id,
+                symbol=prev.symbol,
+                order_id=oid_del,
+                client_order_id=prev.client_order_id,
+                side=prev.side,
+                order_type=prev.order_type,
+                status=del_status,
+                quantity=prev.quantity,
+                filled_quantity=prev.filled_quantity,
+                quantity_unit=prev.quantity_unit,
+                price=prev.price,
+                avg_fill_price=prev.avg_fill_price,
+                position_effect=prev.position_effect,
+                strategy_id=prev.strategy_id,
+                updated_at_utc=datetime.now(UTC),
+                venue_extensions=prev.venue_extensions,
+            )
+
+        default_sym = "FxSpot:21" if self._market_type == "FX" else "Stock:211"
+        default_unit: QuantityUnit = "base" if self._market_type == "FX" else "shares"
+        if row.get("Uic") is not None and row.get("AssetType") is not None:
+            with contextlib.suppress(Exception):
+                norm_at = normalize_saxo_asset_type(str(row["AssetType"]))
+                default_sym = f"{norm_at}:{int(row['Uic'])}"
+                default_unit = default_quantity_unit_for_asset_type(
+                    norm_at, market_type=self._market_type
+                )
+        return OrderSnapshot(
+            route=self.route,
+            account_id=self.account_id,
+            symbol=default_sym,
+            order_id=oid_del,
+            client_order_id=str(row.get("ExternalReference") or "").strip() or None,
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            status=del_status,
+            quantity=Decimal("0"),
+            filled_quantity=Decimal("0"),
+            quantity_unit=default_unit,
+            updated_at_utc=datetime.now(UTC),
+        )
+
     def _merge_quote_delta_locked(self, ref: str, delta: Any) -> dict[str, Any]:
-        """Deep-merge Saxo partial delta JSON frames onto the subscription's cached state."""
+        """Recursively copy-on-write merge Saxo partial delta frames onto cached state."""
         if not isinstance(delta, Mapping):
             return {}
-        state = self._quote_state_by_ref.setdefault(ref, {})
-        for k, v in delta.items():
-            if isinstance(v, Mapping) and isinstance(state.get(k), dict):
-                state[k].update(v)
-            elif isinstance(v, Mapping):
-                state[k] = dict(v)
-            else:
-                state[k] = v
-        return dict(state)
+        prev_state = self._quote_state_by_ref.get(ref, {})
+        merged = _deep_merge_dicts(prev_state, delta)
+        self._quote_state_by_ref[ref] = merged
+        return _deep_merge_dicts(merged, {})
 
     def _project_ws_order(self, row: Mapping[str, Any]) -> OrderSnapshot | None:
         oid = str(row.get("OrderId") or "").strip()
