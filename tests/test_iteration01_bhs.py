@@ -604,3 +604,172 @@ def test_bhs06_ws_deleted_order_state_recursive_delta_merge_and_frame_size_guard
     stream.stop()
 
 
+def test_bhs07_paper_short_collateral_mtm_equity_and_amend_validation() -> None:
+    """BHS-07: Paper short sales lock collateral (no phantom cash), revalue MTM, & check amend."""
+    from dataclasses import dataclass, field
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from bt_api_base.contracts.models import (
+        AmendOrderRequest,
+        OrderRequest,
+        OrderSide,
+        OrderType,
+        TickerSnapshot,
+    )
+    from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
+
+    from bt_api_saxo.live_route_driver import SaxoLiveRouteDriver
+    from bt_api_saxo.manifest import build_manifest
+
+    @dataclass
+    class _PaperCfg:
+        account_id: str = "saxo-paper"
+        environment: str = "simulation"
+        write_enabled: bool = True
+        credentials: dict[str, str] = field(default_factory=dict)
+        options: dict[str, str] = field(
+            default_factory=lambda: {
+                "execution_backend": "local_paper",
+                "initial_equity": "10000",
+            }
+        )
+
+    def _pgrant(drv: SaxoLiveRouteDriver, coid: str) -> WriteAdmissionGrant:
+        nat = drv.reserve_native_identity(account_id="saxo-paper", client_order_id=coid)
+        return WriteAdmissionGrant(
+            intent_id=f"intent-{coid}",
+            route=drv.descriptor.route_key,
+            session_generation=drv.current_session_generation(),
+            native_identity=nat,
+        )
+
+    manifest = build_manifest()
+    with SaxoLiveRouteDriver(
+        manifest=manifest,
+        descriptor=manifest.routes["SAXO___STK"],
+        route_config=_PaperCfg(),
+    ) as drv:
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="SAXO___STK",
+                symbol="Stock:211",
+                last_price=Decimal("200.00"),
+                bid_price=Decimal("200.00"),
+                ask_price=Decimal("200.00"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        # 1. Naked short exceeding free cash (100 shares * 200 = 20000 > 10000) rejected
+        over_short = drv.send_single_write(
+            _pgrant(drv, "short-too-big"),
+            "place_order",
+            OrderRequest(
+                symbol="Stock:211",
+                side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("100"),
+                quantity_unit="shares",
+                client_order_id="short-too-big",
+            ),
+        )
+        assert over_short.status == WriteStatus.DEFINITE_REJECT
+        assert over_short.error_code == "InsufficientFunds"
+
+        # 2. Short 10 shares @ 200 locks 2000 collateral (available=8000, total equity=10000)
+        ok_short = drv.send_single_write(
+            _pgrant(drv, "short-10"),
+            "place_order",
+            OrderRequest(
+                symbol="Stock:211",
+                side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                client_order_id="short-10",
+            ),
+        )
+        assert ok_short.status == WriteStatus.SENT
+        bal_entry = drv.fetch_balances("saxo-paper")[0]
+        assert bal_entry.available == Decimal("8000")
+        assert bal_entry.total == Decimal("10000")
+
+        # 3. Price drops from 200 -> 185: short unrealized PnL = +150, total equity = 10150
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="SAXO___STK",
+                symbol="Stock:211",
+                last_price=Decimal("185.00"),
+                bid_price=Decimal("185.00"),
+                ask_price=Decimal("185.00"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        pos = drv.fetch_positions("saxo-paper")[0]
+        assert pos.position_side == "SHORT"
+        assert pos.unrealized_pnl == Decimal("150")
+        acct_mtm = drv.get_account_summary("saxo-paper")
+        assert acct_mtm.equity == Decimal("10150")
+        assert acct_mtm.used_margin == Decimal("2000")
+
+        # 4. Cover 10 short @ 185 -> realized +150, flat position, available=10150, equity=10150
+        cover_out = drv.send_single_write(
+            _pgrant(drv, "cover-10"),
+            "place_order",
+            OrderRequest(
+                symbol="Stock:211",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                client_order_id="cover-10",
+            ),
+        )
+        assert cover_out.status == WriteStatus.SENT
+        assert drv.fetch_positions("saxo-paper") == ()
+        bal_flat = drv.fetch_balances("saxo-paper")[0]
+        assert bal_flat.available == Decimal("10150")
+        assert bal_flat.total == Decimal("10150")
+
+        # 5. Resting order amend enforces tick_size & lot_size rules
+        rest_out = drv.send_single_write(
+            _pgrant(drv, "rest-1"),
+            "place_order",
+            OrderRequest(
+                symbol="Stock:211",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("5"),
+                quantity_unit="shares",
+                price=Decimal("170.00"),
+                client_order_id="rest-1",
+            ),
+        )
+        assert rest_out.status == WriteStatus.SENT
+        bad_tick_amend = drv.send_single_write(
+            _pgrant(drv, "amend-bad-tick"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="Stock:211",
+                client_order_id="rest-1",
+                new_price=Decimal("170.004"),
+            ),
+        )
+        assert bad_tick_amend.status == WriteStatus.DEFINITE_REJECT
+        assert bad_tick_amend.error_code == "PriceNotInTickSizeIncrements"
+
+        bad_lot_amend = drv.send_single_write(
+            _pgrant(drv, "amend-bad-lot"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="Stock:211",
+                client_order_id="rest-1",
+                new_quantity=Decimal("2.5"),
+                quantity_unit="shares",
+            ),
+        )
+        assert bad_lot_amend.status == WriteStatus.DEFINITE_REJECT
+        assert bad_lot_amend.error_code == "AmountBelowMinimumLotSize"
+
+
+

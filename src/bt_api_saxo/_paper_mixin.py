@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
+from bt_api_base.contracts.errors import ContractError, UnsupportedQuantityConversionError
 from bt_api_base.contracts.models import (
     AmendOrderRequest,
     CancelOrderRequest,
@@ -25,6 +26,7 @@ from bt_api_base.contracts.models import (
     OrderSnapshot,
     OrderType,
     PositionSnapshot,
+    QuantityUnit,
     TickerSnapshot,
 )
 from bt_api_base.contracts.write_safety import (
@@ -34,7 +36,11 @@ from bt_api_base.contracts.write_safety import (
     WriteStatus,
 )
 
-from bt_api_saxo.normalization import SAXO_MAX_EXTERNAL_REFERENCE_LEN
+from bt_api_saxo.normalization import (
+    SAXO_MAX_EXTERNAL_REFERENCE_LEN,
+    validate_saxo_quantity_unit,
+    validate_saxo_quantity_unit_value,
+)
 
 ACTIVE_PAPER_STATUSES: frozenset[OrderLifecycleStatus] = frozenset(
     {
@@ -95,6 +101,154 @@ class SaxoPaperExecutionMixin:
             self._paper_balances[account_id] = bal
         return bal
 
+    def _compute_paper_order_reserve_locked(
+        self,
+        *,
+        account_id: str,
+        symbol: str,
+        side: OrderSide,
+        qty: Decimal,
+        price: Decimal,
+        exclude_order_id: str | None = None,
+    ) -> Decimal:
+        """Compute cash/collateral reserve required for an active BUY or short-opening SELL."""
+        pos = self._paper_positions.get((account_id, symbol))
+        other_same_side_qty = sum(
+            (
+                o.quantity - o.filled_quantity
+                for oid, o in self._paper_orders.items()
+                if oid != exclude_order_id
+                and o.account_id == account_id
+                and o.symbol == symbol
+                and o.side == side
+                and o.status in ACTIVE_PAPER_STATUSES
+            ),
+            Decimal("0"),
+        )
+        if side == OrderSide.BUY:
+            short_qty = (
+                pos.quantity if (pos is not None and pos.position_side == "SHORT") else Decimal("0")
+            )
+            avail_cover = max(Decimal("0"), short_qty - other_same_side_qty)
+            cover_qty = min(qty, avail_cover)
+            open_long_qty = qty - cover_qty
+            short_entry = (
+                pos.avg_entry_price
+                if (pos is not None and pos.avg_entry_price is not None)
+                else price
+            )
+            loss_reserve = cover_qty * max(Decimal("0"), price - short_entry)
+            return open_long_qty * price + loss_reserve
+
+        long_qty = (
+            pos.quantity if (pos is not None and pos.position_side == "LONG") else Decimal("0")
+        )
+        avail_close = max(Decimal("0"), long_qty - other_same_side_qty)
+        close_qty = min(qty, avail_close)
+        open_short_qty = qty - close_qty
+        return open_short_qty * price
+
+    def _compute_paper_fill_free_requirement_locked(
+        self,
+        *,
+        account_id: str,
+        symbol: str,
+        side: OrderSide,
+        qty: Decimal,
+        exec_px: Decimal,
+    ) -> Decimal:
+        """Compute net `bal['free']` required to execute an immediate fill at `exec_px`."""
+        pos = self._paper_positions.get((account_id, symbol))
+        if side == OrderSide.BUY:
+            if pos is not None and pos.position_side == "SHORT":
+                cover_qty = min(qty, pos.quantity)
+                open_long_qty = qty - cover_qty
+                entry_px = pos.avg_entry_price if pos.avg_entry_price is not None else exec_px
+                released = cover_qty * (Decimal("2") * entry_px - exec_px)
+                needed = open_long_qty * exec_px - released
+                return max(Decimal("0"), needed)
+            return qty * exec_px
+
+        if pos is not None and pos.position_side == "LONG":
+            close_qty = min(qty, pos.quantity)
+            open_short_qty = qty - close_qty
+            proceeds = close_qty * exec_px
+            needed = open_short_qty * exec_px - proceeds
+            return max(Decimal("0"), needed)
+        return qty * exec_px
+
+    def _compute_paper_account_metrics_locked(self, account_id: str) -> dict[str, Decimal]:
+        """Compute mark-to-market equity, available cash, locked margin, and unrealized PnL."""
+        bal = self._ensure_paper_account_locked(account_id)
+        free = bal["free"]
+        order_locked = bal["locked"]
+        position_margin = Decimal("0")
+        positions_equity = Decimal("0")
+        unrealized_pnl = Decimal("0")
+
+        for (acct, _sym), pos in self._paper_positions.items():
+            if acct != account_id or pos.quantity <= Decimal("0"):
+                continue
+            entry_px = pos.avg_entry_price or pos.mark_price or Decimal("0")
+            mark_px = pos.mark_price or entry_px
+            cost_basis = pos.quantity * entry_px
+            position_margin += cost_basis
+            if pos.position_side == "LONG":
+                pnl = pos.quantity * (mark_px - entry_px)
+                positions_equity += pos.quantity * mark_px
+            else:
+                pnl = pos.quantity * (entry_px - mark_px)
+                positions_equity += max(Decimal("0"), cost_basis + pnl)
+            unrealized_pnl += pnl
+
+        return {
+            "free": free,
+            "order_locked": order_locked,
+            "position_margin": position_margin,
+            "locked_total": order_locked + position_margin,
+            "unrealized_pnl": unrealized_pnl,
+            "positions_equity": positions_equity,
+            "total_equity": free + order_locked + positions_equity,
+        }
+
+    def _revalue_paper_positions_locked(
+        self,
+        canon_symbol: str,
+        ticker: TickerSnapshot,
+    ) -> None:
+        mark_px = ticker.last_price
+        if mark_px is None:
+            if ticker.bid_price is not None and ticker.ask_price is not None:
+                mark_px = (ticker.bid_price + ticker.ask_price) / Decimal("2")
+            else:
+                mark_px = ticker.bid_price or ticker.ask_price
+        if mark_px is None or mark_px <= Decimal("0"):
+            return
+
+        for pos_key, pos in list(self._paper_positions.items()):
+            if pos.symbol != canon_symbol:
+                continue
+            entry_px = pos.avg_entry_price if pos.avg_entry_price is not None else mark_px
+            pnl = (
+                pos.quantity * (mark_px - entry_px)
+                if pos.position_side == "LONG"
+                else pos.quantity * (entry_px - mark_px)
+            )
+            self._paper_positions[pos_key] = PositionSnapshot(
+                route=pos.route,
+                account_id=pos.account_id,
+                symbol=pos.symbol,
+                position_side=pos.position_side,
+                quantity=pos.quantity,
+                quantity_unit=pos.quantity_unit,
+                avg_entry_price=entry_px,
+                mark_price=mark_px,
+                unrealized_pnl=pnl,
+                strategy_id=pos.strategy_id,
+                observed_at_utc=ticker.observed_at_utc,
+                venue_extensions=pos.venue_extensions,
+            )
+
     def _paper_reject(
         self,
         grant: WriteAdmissionGrant,
@@ -133,16 +287,19 @@ class SaxoPaperExecutionMixin:
                 f"ExternalReference exceeds {SAXO_MAX_EXTERNAL_REFERENCE_LEN} characters",
             )
         try:
+            validate_saxo_quantity_unit(self.descriptor.route_key, request)
             canon = self.canonical_symbol(request.symbol)
             spec = self.get_instrument_spec(canon)
-        except Exception as exc:
+        except (UnsupportedQuantityConversionError, ContractError, Exception) as exc:
             return self._paper_reject(grant, native_id, "IllegalInstrumentId", str(exc))
 
-        qty = (
-            request.quantity * spec.lot_size
-            if request.quantity_unit == "lots"
-            else request.quantity
-        )
+        if request.quantity_unit == "lots" and spec.native_quantity_unit != "lots":
+            qty = request.quantity * spec.lot_size
+            eff_unit: QuantityUnit = spec.native_quantity_unit
+        else:
+            qty = request.quantity
+            eff_unit = request.quantity_unit
+
         if qty < spec.min_qty or (qty % spec.lot_size) != Decimal("0"):
             return self._paper_reject(
                 grant,
@@ -150,12 +307,26 @@ class SaxoPaperExecutionMixin:
                 "AmountBelowMinimumLotSize",
                 f"Quantity {qty} violates min_qty={spec.min_qty} or lot_size={spec.lot_size}",
             )
+        if spec.max_qty is not None and qty > spec.max_qty:
+            return self._paper_reject(
+                grant,
+                native_id,
+                "AmountExceedsMaximumOrderSize",
+                f"Quantity {qty} exceeds max_qty={spec.max_qty}",
+            )
         if request.price is not None and (request.price % spec.tick_size) != Decimal("0"):
             return self._paper_reject(
                 grant,
                 native_id,
                 "PriceNotInTickSizeIncrements",
                 f"Price {request.price} not aligned to tick_size {spec.tick_size}",
+            )
+        if request.stop_price is not None and (request.stop_price % spec.tick_size) != Decimal("0"):
+            return self._paper_reject(
+                grant,
+                native_id,
+                "PriceNotInTickSizeIncrements",
+                f"Stop price {request.stop_price} not aligned to tick_size {spec.tick_size}",
             )
 
         tk = self.get_ticker(canon)
@@ -168,7 +339,7 @@ class SaxoPaperExecutionMixin:
             market_ask = tk.ask_price or tk.last_price or Decimal("100")
             market_bid = tk.bid_price or tk.last_price or Decimal("100")
             should_fill = False
-            exec_px = request.price or market_ask
+            exec_px = request.price or (market_ask if request.side == OrderSide.BUY else market_bid)
             if request.order_type == OrderType.MARKET:
                 should_fill = True
                 exec_px = market_ask if request.side == OrderSide.BUY else market_bid
@@ -180,15 +351,6 @@ class SaxoPaperExecutionMixin:
                     should_fill = True
                     exec_px = market_bid
 
-            reserve_notional = qty * (request.price or request.stop_price or exec_px)
-            if request.side == OrderSide.BUY and bal["free"] < reserve_notional:
-                return self._paper_reject(
-                    grant,
-                    native_id,
-                    "InsufficientFunds",
-                    f"Insufficient local paper funds ({bal['free']} < {reserve_notional})",
-                )
-
             ext: dict[str, Any] = {
                 "exchange": "SAXO",
                 "environment": "simulation",
@@ -199,6 +361,20 @@ class SaxoPaperExecutionMixin:
                 ext["stop_trigger_price"] = str(request.stop_price)
 
             if should_fill:
+                req_free = self._compute_paper_fill_free_requirement_locked(
+                    account_id=native_id.account_id,
+                    symbol=canon,
+                    side=request.side,
+                    qty=qty,
+                    exec_px=exec_px,
+                )
+                if bal["free"] < req_free:
+                    return self._paper_reject(
+                        grant,
+                        native_id,
+                        "InsufficientFunds",
+                        f"Insufficient local paper funds ({bal['free']} < {req_free})",
+                    )
                 snap = OrderSnapshot(
                     route=self.descriptor.route_key,
                     account_id=native_id.account_id,
@@ -210,7 +386,7 @@ class SaxoPaperExecutionMixin:
                     status=OrderLifecycleStatus.FILLED,
                     quantity=qty,
                     filled_quantity=qty,
-                    quantity_unit=request.quantity_unit,
+                    quantity_unit=eff_unit,
                     price=request.price,
                     avg_fill_price=exec_px,
                     position_effect=request.position_effect,
@@ -222,7 +398,22 @@ class SaxoPaperExecutionMixin:
                 self._paper_order_id_by_coid[(native_id.account_id, coid)] = oid
                 self._apply_paper_fill_locked(snap, exec_px=exec_px, now=now)
             else:
-                if request.side == OrderSide.BUY:
+                ref_px = request.price or request.stop_price or exec_px
+                reserve_notional = self._compute_paper_order_reserve_locked(
+                    account_id=native_id.account_id,
+                    symbol=canon,
+                    side=request.side,
+                    qty=qty,
+                    price=ref_px,
+                )
+                if bal["free"] < reserve_notional:
+                    return self._paper_reject(
+                        grant,
+                        native_id,
+                        "InsufficientFunds",
+                        f"Insufficient local paper funds ({bal['free']} < {reserve_notional})",
+                    )
+                if reserve_notional > Decimal("0"):
                     bal["free"] -= reserve_notional
                     bal["locked"] += reserve_notional
                     self._paper_locked_by_oid[oid] = (native_id.account_id, reserve_notional)
@@ -237,7 +428,7 @@ class SaxoPaperExecutionMixin:
                     status=OrderLifecycleStatus.OPEN,
                     quantity=qty,
                     filled_quantity=Decimal("0"),
-                    quantity_unit=request.quantity_unit,
+                    quantity_unit=eff_unit,
                     price=request.price or request.stop_price,
                     avg_fill_price=None,
                     position_effect=request.position_effect,
@@ -273,24 +464,93 @@ class SaxoPaperExecutionMixin:
                 return self._paper_reject(
                     grant, native_id, "OrderNotFound", "Active paper order not found for amend"
                 )
-            new_qty = (
-                request.new_quantity if request.new_quantity is not None else existing.quantity
-            )
+            try:
+                req_canon = self.canonical_symbol(request.symbol)
+                if req_canon != existing.symbol:
+                    return self._paper_reject(
+                        grant,
+                        native_id,
+                        "ORDER_SYMBOL_MISMATCH",
+                        f"Amend symbol {req_canon!r} != order symbol {existing.symbol!r}",
+                    )
+                if request.quantity_unit is not None:
+                    validate_saxo_quantity_unit_value(
+                        self.descriptor.route_key, existing.symbol, request.quantity_unit
+                    )
+                spec = self.get_instrument_spec(existing.symbol)
+            except (UnsupportedQuantityConversionError, ContractError, Exception) as exc:
+                return self._paper_reject(grant, native_id, "IllegalInstrumentId", str(exc))
+
+            if request.new_quantity is not None:
+                if request.new_quantity <= Decimal("0"):
+                    return self._paper_reject(
+                        grant, native_id, "InvalidOrderSize", "Amended quantity <= 0"
+                    )
+                in_unit: QuantityUnit = request.quantity_unit or existing.quantity_unit
+                if in_unit == "lots" and spec.native_quantity_unit != "lots":
+                    new_qty = request.new_quantity * spec.lot_size
+                    out_unit: QuantityUnit = spec.native_quantity_unit
+                else:
+                    new_qty = request.new_quantity
+                    out_unit = in_unit
+            else:
+                new_qty = existing.quantity
+                out_unit = existing.quantity_unit
+
+            if new_qty < spec.min_qty or (new_qty % spec.lot_size) != Decimal("0"):
+                return self._paper_reject(
+                    grant,
+                    native_id,
+                    "AmountBelowMinimumLotSize",
+                    f"Amended quantity {new_qty} violates min_qty={spec.min_qty} or "
+                    f"lot_size={spec.lot_size}",
+                )
+            if spec.max_qty is not None and new_qty > spec.max_qty:
+                return self._paper_reject(
+                    grant,
+                    native_id,
+                    "AmountExceedsMaximumOrderSize",
+                    f"Amended quantity {new_qty} exceeds max_qty={spec.max_qty}",
+                )
+
             new_px = request.new_price if request.new_price is not None else existing.price
-            if existing.side == OrderSide.BUY and new_px is not None:
+            if new_px is not None:
+                if new_px <= Decimal("0"):
+                    return self._paper_reject(
+                        grant, native_id, "IllegalPrice", "Amended price must be > 0"
+                    )
+                if (new_px % spec.tick_size) != Decimal("0"):
+                    return self._paper_reject(
+                        grant,
+                        native_id,
+                        "PriceNotInTickSizeIncrements",
+                        f"Amended price {new_px} not aligned to tick_size {spec.tick_size}",
+                    )
+
+            if new_px is not None:
                 bal = self._ensure_paper_account_locked(existing.account_id)
                 _acct, old_locked = self._paper_locked_by_oid.get(
                     existing.order_id, (existing.account_id, Decimal("0"))
                 )
-                new_locked = new_qty * new_px
+                new_locked = self._compute_paper_order_reserve_locked(
+                    account_id=existing.account_id,
+                    symbol=existing.symbol,
+                    side=existing.side,
+                    qty=new_qty,
+                    price=new_px,
+                    exclude_order_id=existing.order_id,
+                )
                 delta = new_locked - old_locked
                 if bal["free"] < delta:
                     return self._paper_reject(
                         grant, native_id, "InsufficientFunds", "Insufficient funds for amend"
                     )
                 bal["free"] -= delta
-                bal["locked"] += delta
-                self._paper_locked_by_oid[existing.order_id] = (existing.account_id, new_locked)
+                bal["locked"] = max(Decimal("0"), bal["locked"] + delta)
+                if new_locked > Decimal("0"):
+                    self._paper_locked_by_oid[existing.order_id] = (existing.account_id, new_locked)
+                else:
+                    self._paper_locked_by_oid.pop(existing.order_id, None)
 
             amended = OrderSnapshot(
                 route=existing.route,
@@ -303,7 +563,7 @@ class SaxoPaperExecutionMixin:
                 status=existing.status,
                 quantity=new_qty,
                 filled_quantity=existing.filled_quantity,
-                quantity_unit=request.quantity_unit or existing.quantity_unit,
+                quantity_unit=out_unit,
                 price=new_px,
                 avg_fill_price=existing.avg_fill_price,
                 position_effect=existing.position_effect,
@@ -386,11 +646,37 @@ class SaxoPaperExecutionMixin:
             bal["locked"] = max(Decimal("0"), bal["locked"] - locked_amt)
             bal["free"] += locked_amt
 
-        notional = order.quantity * exec_px
+        pos_key = (order.account_id, order.symbol)
+        prev = self._paper_positions.get(pos_key)
+        prev_entry = (
+            prev.avg_entry_price
+            if (prev is not None and prev.avg_entry_price is not None)
+            else exec_px
+        )
+
+        # Collateralized double-entry cash settlement (conserves equity across LONG, SHORT & flips)
         if order.side == OrderSide.BUY:
-            bal["free"] = max(Decimal("0"), bal["free"] - notional)
+            if prev is not None and prev.position_side == "SHORT":
+                cover_qty = min(order.quantity, prev.quantity)
+                open_long_qty = order.quantity - cover_qty
+                released = cover_qty * (Decimal("2") * prev_entry - exec_px)
+                bal["free"] = max(
+                    Decimal("0"),
+                    bal["free"] + released - open_long_qty * exec_px,
+                )
+            else:
+                bal["free"] = max(Decimal("0"), bal["free"] - order.quantity * exec_px)
         else:
-            bal["free"] += notional
+            if prev is not None and prev.position_side == "LONG":
+                close_qty = min(order.quantity, prev.quantity)
+                open_short_qty = order.quantity - close_qty
+                bal["free"] = max(
+                    Decimal("0"),
+                    bal["free"] + close_qty * exec_px - open_short_qty * exec_px,
+                )
+            else:
+                # Opening or adding to SHORT locks 100% notional collateral out of free cash
+                bal["free"] = max(Decimal("0"), bal["free"] - order.quantity * exec_px)
 
         fill_id = f"SIMFILL-{len(self._paper_fills) + 1:06d}"
         fill = FillSnapshot(
@@ -412,8 +698,6 @@ class SaxoPaperExecutionMixin:
         )
         self._paper_fills.append(fill)
 
-        pos_key = (order.account_id, order.symbol)
-        prev = self._paper_positions.get(pos_key)
         signed_prev = (
             Decimal("0")
             if prev is None
@@ -437,16 +721,22 @@ class SaxoPaperExecutionMixin:
                 )
             else:
                 avg_px = exec_px
+            new_qty_abs = abs(new_signed)
+            unrl = (
+                new_qty_abs * (exec_px - avg_px)
+                if new_side == "LONG"
+                else new_qty_abs * (avg_px - exec_px)
+            )
             self._paper_positions[pos_key] = PositionSnapshot(
                 route=order.route,
                 account_id=order.account_id,
                 symbol=order.symbol,
                 position_side=new_side,
-                quantity=abs(new_signed),
+                quantity=new_qty_abs,
                 quantity_unit=order.quantity_unit,
                 avg_entry_price=avg_px,
                 mark_price=exec_px,
-                unrealized_pnl=Decimal("0"),
+                unrealized_pnl=unrl,
                 strategy_id=order.strategy_id,
                 observed_at_utc=now,
                 venue_extensions={"simulated": True, "execution_backend": "local_paper"},

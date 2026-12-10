@@ -430,6 +430,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
             self._cache_put_locked(self._tickers, canon, normalized)
             if self._active_backend == "local_paper":
                 matched = self._match_resting_paper_orders_locked(canon, normalized)
+                self._revalue_paper_positions_locked(canon, normalized)
         self._emit_event(strategy_scope=None, payload=normalized, allow_coalesce=True)
         for scope, ev in matched:
             self._emit_event(strategy_scope=scope, payload=ev, allow_coalesce=False)
@@ -765,23 +766,25 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
             )
 
         with self._lock:
-            bal = self._ensure_paper_account_locked(account_id)
-            free = bal["free"]
-            locked = bal["locked"]
+            p_metrics = self._compute_paper_account_metrics_locked(account_id)
         return (
             BalanceSnapshot(
                 route=self.descriptor.route_key,
                 account_id=account_id,
                 currency=self._paper_currency,
-                total=free + locked,
-                available=free,
-                locked=locked,
+                total=p_metrics["total_equity"],
+                available=p_metrics["free"],
+                locked=p_metrics["locked_total"],
                 observed_at_utc=datetime.now(UTC),
                 venue_extensions={
                     "exchange": "SAXO",
                     "environment": "simulation",
                     "execution_backend": "local_paper",
                     "simulated": True,
+                    "order_locked": str(p_metrics["order_locked"]),
+                    "margin_used_by_open_positions": str(p_metrics["position_margin"]),
+                    "unrealized_pnl": str(p_metrics["unrealized_pnl"]),
+                    "unrealized_positions_value": str(p_metrics["positions_equity"]),
                 },
             ),
         )
