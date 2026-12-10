@@ -94,6 +94,15 @@ class SaxoPaperExecutionMixin:
     def get_ticker(self, symbol: str) -> TickerSnapshot:  # pragma: no cover
         raise NotImplementedError
 
+    def _emit_event(
+        self,
+        *,
+        strategy_scope: str | None,
+        payload: object,
+        allow_coalesce: bool = False,
+    ) -> None:  # pragma: no cover
+        raise NotImplementedError
+
     def _ensure_paper_account_locked(self, account_id: str) -> dict[str, Decimal]:
         bal = self._paper_balances.get(account_id)
         if bal is None:
@@ -288,10 +297,35 @@ class SaxoPaperExecutionMixin:
             )
         try:
             validate_saxo_quantity_unit(self.descriptor.route_key, request)
-            canon = self.canonical_symbol(request.symbol)
-            spec = self.get_instrument_spec(canon)
+            spec = self.get_instrument_spec(request.symbol)
+            canon = spec.instrument_id.canonical_symbol
         except (UnsupportedQuantityConversionError, ContractError, Exception) as exc:
             return self._paper_reject(grant, native_id, "IllegalInstrumentId", str(exc))
+
+        if request.order_type == OrderType.LIMIT and (
+            request.price is None or request.price <= Decimal("0")
+        ):
+            return self._paper_reject(
+                grant, native_id, "InvalidOrderPrice", "Limit order requires price > 0"
+            )
+        if request.order_type == OrderType.STOP_MARKET and (
+            request.stop_price is None or request.stop_price <= Decimal("0")
+        ):
+            return self._paper_reject(
+                grant, native_id, "InvalidOrderPrice", "Stop order requires stop_price > 0"
+            )
+        if request.order_type == OrderType.STOP_LIMIT and (
+            request.stop_price is None
+            or request.stop_price <= Decimal("0")
+            or request.price is None
+            or request.price <= Decimal("0")
+        ):
+            return self._paper_reject(
+                grant,
+                native_id,
+                "InvalidOrderPrice",
+                "StopLimit order requires both stop_price and price > 0",
+            )
 
         if request.quantity_unit == "lots" and spec.native_quantity_unit != "lots":
             qty = request.quantity * spec.lot_size
@@ -332,6 +366,17 @@ class SaxoPaperExecutionMixin:
         tk = self.get_ticker(canon)
         now = datetime.now(UTC)
         with self._lock:
+            existing_oid = self._paper_order_id_by_coid.get((native_id.account_id, coid))
+            if existing_oid is not None:
+                existing_ord = self._paper_orders.get(existing_oid)
+                if existing_ord is not None and existing_ord.status in ACTIVE_PAPER_STATUSES:
+                    return self._paper_reject(
+                        grant,
+                        native_id,
+                        "DuplicateClientOrderId",
+                        f"Active paper order {existing_oid!r} already uses "
+                        f"client_order_id={coid!r}",
+                    )
             self._paper_seq += 1
             oid = f"SIMPAPER-{self._paper_seq:06d}"
             bal = self._ensure_paper_account_locked(native_id.account_id)
@@ -339,6 +384,7 @@ class SaxoPaperExecutionMixin:
             market_ask = tk.ask_price or tk.last_price or Decimal("100")
             market_bid = tk.bid_price or tk.last_price or Decimal("100")
             should_fill = False
+            stop_triggered_on_entry = False
             exec_px = request.price or (market_ask if request.side == OrderSide.BUY else market_bid)
             if request.order_type == OrderType.MARKET:
                 should_fill = True
@@ -350,6 +396,28 @@ class SaxoPaperExecutionMixin:
                 elif request.side == OrderSide.SELL and request.price <= market_bid:
                     should_fill = True
                     exec_px = market_bid
+            elif request.order_type == OrderType.STOP_MARKET and request.stop_price is not None:
+                if request.side == OrderSide.BUY and market_ask >= request.stop_price:
+                    should_fill = True
+                    exec_px = market_ask
+                elif request.side == OrderSide.SELL and market_bid <= request.stop_price:
+                    should_fill = True
+                    exec_px = market_bid
+            elif (
+                request.order_type == OrderType.STOP_LIMIT
+                and request.stop_price is not None
+                and request.price is not None
+            ):
+                if request.side == OrderSide.BUY and market_ask >= request.stop_price:
+                    stop_triggered_on_entry = True
+                    if market_ask <= request.price:
+                        should_fill = True
+                        exec_px = market_ask
+                elif request.side == OrderSide.SELL and market_bid <= request.stop_price:
+                    stop_triggered_on_entry = True
+                    if market_bid >= request.price:
+                        should_fill = True
+                        exec_px = market_bid
 
             ext: dict[str, Any] = {
                 "exchange": "SAXO",
@@ -359,6 +427,8 @@ class SaxoPaperExecutionMixin:
             }
             if request.stop_price is not None:
                 ext["stop_trigger_price"] = str(request.stop_price)
+            if stop_triggered_on_entry:
+                ext["stop_triggered"] = True
 
             if should_fill:
                 req_free = self._compute_paper_fill_free_requirement_locked(
@@ -453,6 +523,7 @@ class SaxoPaperExecutionMixin:
         native_id: NativeOrderIdentity,
         request: AmendOrderRequest,
     ) -> WriteOutcome:
+        emitted: list[tuple[str | None, object]] = []
         with self._lock:
             oid = request.order_id or (
                 self._paper_order_id_by_coid.get(
@@ -465,7 +536,8 @@ class SaxoPaperExecutionMixin:
                     grant, native_id, "OrderNotFound", "Active paper order not found for amend"
                 )
             try:
-                req_canon = self.canonical_symbol(request.symbol)
+                req_spec = self.get_instrument_spec(request.symbol)
+                req_canon = req_spec.instrument_id.canonical_symbol
                 if req_canon != existing.symbol:
                     return self._paper_reject(
                         grant,
@@ -477,7 +549,7 @@ class SaxoPaperExecutionMixin:
                     validate_saxo_quantity_unit_value(
                         self.descriptor.route_key, existing.symbol, request.quantity_unit
                     )
-                spec = self.get_instrument_spec(existing.symbol)
+                spec = req_spec
             except (UnsupportedQuantityConversionError, ContractError, Exception) as exc:
                 return self._paper_reject(grant, native_id, "IllegalInstrumentId", str(exc))
 
@@ -527,58 +599,123 @@ class SaxoPaperExecutionMixin:
                         f"Amended price {new_px} not aligned to tick_size {spec.tick_size}",
                     )
 
-            if new_px is not None:
+            tk = self.get_ticker(existing.symbol)
+            market_ask = tk.ask_price or tk.last_price
+            market_bid = tk.bid_price or tk.last_price
+            cross_exec_px: Decimal | None = None
+            if existing.order_type == OrderType.LIMIT and new_px is not None:
+                if (
+                    existing.side == OrderSide.BUY
+                    and market_ask is not None
+                    and new_px >= market_ask
+                ):
+                    cross_exec_px = market_ask
+                elif (
+                    existing.side == OrderSide.SELL
+                    and market_bid is not None
+                    and new_px <= market_bid
+                ):
+                    cross_exec_px = market_bid
+
+            now = datetime.now(UTC)
+            if cross_exec_px is not None:
                 bal = self._ensure_paper_account_locked(existing.account_id)
                 _acct, old_locked = self._paper_locked_by_oid.get(
                     existing.order_id, (existing.account_id, Decimal("0"))
                 )
-                new_locked = self._compute_paper_order_reserve_locked(
+                req_free = self._compute_paper_fill_free_requirement_locked(
                     account_id=existing.account_id,
                     symbol=existing.symbol,
                     side=existing.side,
                     qty=new_qty,
-                    price=new_px,
-                    exclude_order_id=existing.order_id,
+                    exec_px=cross_exec_px,
                 )
-                delta = new_locked - old_locked
-                if bal["free"] < delta:
+                if bal["free"] + old_locked < req_free:
                     return self._paper_reject(
                         grant, native_id, "InsufficientFunds", "Insufficient funds for amend"
                     )
-                bal["free"] -= delta
-                bal["locked"] = max(Decimal("0"), bal["locked"] + delta)
-                if new_locked > Decimal("0"):
-                    self._paper_locked_by_oid[existing.order_id] = (existing.account_id, new_locked)
-                else:
-                    self._paper_locked_by_oid.pop(existing.order_id, None)
+                amended = OrderSnapshot(
+                    route=existing.route,
+                    account_id=existing.account_id,
+                    symbol=existing.symbol,
+                    order_id=existing.order_id,
+                    client_order_id=existing.client_order_id,
+                    side=existing.side,
+                    order_type=existing.order_type,
+                    status=OrderLifecycleStatus.FILLED,
+                    quantity=new_qty,
+                    filled_quantity=new_qty,
+                    quantity_unit=out_unit,
+                    price=new_px,
+                    avg_fill_price=cross_exec_px,
+                    position_effect=existing.position_effect,
+                    strategy_id=existing.strategy_id,
+                    updated_at_utc=now,
+                    venue_extensions=existing.venue_extensions,
+                )
+                self._paper_orders[amended.order_id] = amended
+                fill = self._apply_paper_fill_locked(amended, exec_px=cross_exec_px, now=now)
+                emitted.append((amended.strategy_id, amended))
+                emitted.append((amended.strategy_id, fill))
+            else:
+                if new_px is not None:
+                    bal = self._ensure_paper_account_locked(existing.account_id)
+                    _acct, old_locked = self._paper_locked_by_oid.get(
+                        existing.order_id, (existing.account_id, Decimal("0"))
+                    )
+                    new_locked = self._compute_paper_order_reserve_locked(
+                        account_id=existing.account_id,
+                        symbol=existing.symbol,
+                        side=existing.side,
+                        qty=new_qty,
+                        price=new_px,
+                        exclude_order_id=existing.order_id,
+                    )
+                    delta = new_locked - old_locked
+                    if bal["free"] < delta:
+                        return self._paper_reject(
+                            grant, native_id, "InsufficientFunds", "Insufficient funds for amend"
+                        )
+                    bal["free"] -= delta
+                    bal["locked"] = max(Decimal("0"), bal["locked"] + delta)
+                    if new_locked > Decimal("0"):
+                        self._paper_locked_by_oid[existing.order_id] = (
+                            existing.account_id,
+                            new_locked,
+                        )
+                    else:
+                        self._paper_locked_by_oid.pop(existing.order_id, None)
 
-            amended = OrderSnapshot(
-                route=existing.route,
-                account_id=existing.account_id,
-                symbol=existing.symbol,
-                order_id=existing.order_id,
-                client_order_id=existing.client_order_id,
-                side=existing.side,
-                order_type=existing.order_type,
-                status=existing.status,
-                quantity=new_qty,
-                filled_quantity=existing.filled_quantity,
-                quantity_unit=out_unit,
-                price=new_px,
-                avg_fill_price=existing.avg_fill_price,
-                position_effect=existing.position_effect,
-                strategy_id=existing.strategy_id,
-                updated_at_utc=datetime.now(UTC),
-                venue_extensions=existing.venue_extensions,
-            )
-            self._paper_orders[amended.order_id] = amended
-            return WriteOutcome(
+                amended = OrderSnapshot(
+                    route=existing.route,
+                    account_id=existing.account_id,
+                    symbol=existing.symbol,
+                    order_id=existing.order_id,
+                    client_order_id=existing.client_order_id,
+                    side=existing.side,
+                    order_type=existing.order_type,
+                    status=existing.status,
+                    quantity=new_qty,
+                    filled_quantity=existing.filled_quantity,
+                    quantity_unit=out_unit,
+                    price=new_px,
+                    avg_fill_price=existing.avg_fill_price,
+                    position_effect=existing.position_effect,
+                    strategy_id=existing.strategy_id,
+                    updated_at_utc=now,
+                    venue_extensions=existing.venue_extensions,
+                )
+                self._paper_orders[amended.order_id] = amended
+            outcome = WriteOutcome(
                 status=WriteStatus.SENT,
                 intent_id=grant.intent_id,
                 route=self.descriptor.route_key,
                 native_identity=native_id,
                 order=amended,
             )
+        for scope, ev in emitted:
+            self._emit_event(strategy_scope=scope, payload=ev, allow_coalesce=False)
+        return outcome
 
     def _paper_cancel_order(
         self,
@@ -597,6 +734,19 @@ class SaxoPaperExecutionMixin:
                 return self._paper_reject(
                     grant, native_id, "OrderNotFound", "Active paper order not found for cancel"
                 )
+            if request.symbol and request.symbol.strip():
+                try:
+                    req_spec = self.get_instrument_spec(request.symbol)
+                    req_canon = req_spec.instrument_id.canonical_symbol
+                except (ContractError, Exception) as exc:
+                    return self._paper_reject(grant, native_id, "IllegalInstrumentId", str(exc))
+                if req_canon != existing.symbol:
+                    return self._paper_reject(
+                        grant,
+                        native_id,
+                        "ORDER_SYMBOL_MISMATCH",
+                        f"Cancel symbol {req_canon!r} != order symbol {existing.symbol!r}",
+                    )
             locked_info = self._paper_locked_by_oid.pop(existing.order_id, None)
             if locked_info is not None:
                 acct, locked_amt = locked_info
@@ -758,16 +908,54 @@ class SaxoPaperExecutionMixin:
             if order.price is None:
                 continue
             crossed_px: Decimal | None = None
+            eff_ext = dict(order.venue_extensions)
             if order.order_type == OrderType.LIMIT:
                 if order.side == OrderSide.BUY and ask is not None and ask <= order.price:
                     crossed_px = ask
                 elif order.side == OrderSide.SELL and bid is not None and bid >= order.price:
                     crossed_px = bid
-            elif order.order_type in {OrderType.STOP_MARKET, OrderType.STOP_LIMIT}:
-                if order.side == OrderSide.BUY and ask is not None and ask >= order.price:
+            elif order.order_type == OrderType.STOP_MARKET:
+                trig_raw = eff_ext.get("stop_trigger_price")
+                trig_px = Decimal(str(trig_raw)) if trig_raw is not None else order.price
+                if order.side == OrderSide.BUY and ask is not None and ask >= trig_px:
                     crossed_px = ask
-                elif order.side == OrderSide.SELL and bid is not None and bid <= order.price:
+                elif order.side == OrderSide.SELL and bid is not None and bid <= trig_px:
                     crossed_px = bid
+            elif order.order_type == OrderType.STOP_LIMIT:
+                trig_raw = eff_ext.get("stop_trigger_price")
+                trig_px = Decimal(str(trig_raw)) if trig_raw is not None else order.price
+                lim_px = order.price
+                already_trig = bool(eff_ext.get("stop_triggered"))
+                now_trig = already_trig or (
+                    (order.side == OrderSide.BUY and ask is not None and ask >= trig_px)
+                    or (order.side == OrderSide.SELL and bid is not None and bid <= trig_px)
+                )
+                if now_trig:
+                    if not already_trig:
+                        eff_ext["stop_triggered"] = True
+                        self._paper_orders[oid] = OrderSnapshot(
+                            route=order.route,
+                            account_id=order.account_id,
+                            symbol=order.symbol,
+                            order_id=order.order_id,
+                            client_order_id=order.client_order_id,
+                            side=order.side,
+                            order_type=order.order_type,
+                            status=order.status,
+                            quantity=order.quantity,
+                            filled_quantity=order.filled_quantity,
+                            quantity_unit=order.quantity_unit,
+                            price=order.price,
+                            avg_fill_price=order.avg_fill_price,
+                            position_effect=order.position_effect,
+                            strategy_id=order.strategy_id,
+                            updated_at_utc=now,
+                            venue_extensions=eff_ext,
+                        )
+                    if order.side == OrderSide.BUY and ask is not None and ask <= lim_px:
+                        crossed_px = ask
+                    elif order.side == OrderSide.SELL and bid is not None and bid >= lim_px:
+                        crossed_px = bid
             if crossed_px is not None:
                 filled_ord = OrderSnapshot(
                     route=order.route,
@@ -786,7 +974,7 @@ class SaxoPaperExecutionMixin:
                     position_effect=order.position_effect,
                     strategy_id=order.strategy_id,
                     updated_at_utc=now,
-                    venue_extensions=order.venue_extensions,
+                    venue_extensions=eff_ext,
                 )
                 self._paper_orders[oid] = filled_ord
                 fill = self._apply_paper_fill_locked(filled_ord, exec_px=crossed_px, now=now)

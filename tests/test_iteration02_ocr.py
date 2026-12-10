@@ -606,3 +606,173 @@ def test_ocr03_direct_write_provider_idempotency_terminal_untracked_oco_and_lru(
     finally:
         fx_feed.disconnect()
 
+
+def test_ocr04_local_paper_amend_spread_crossing_stop_limit_two_stage_dup_coid_and_cancel_symbol(
+) -> None:
+    """OCR-04: Local paper spread-crossing amend, 2-stage STOP_LIMIT, dup coid, cancel symbol."""
+    from types import SimpleNamespace
+
+    from bt_api_base.contracts.models import FillSnapshot, OrderLifecycleStatus
+
+    m = build_manifest()
+    stk_desc = m.routes["SAXO___STK"]
+    emitted_events: list[object] = []
+
+    def _sink(**kwargs: Any) -> None:
+        emitted_events.append(kwargs.get("payload"))
+
+    cfg = SimpleNamespace(
+        account_id="saxo-paper-1",
+        write_enabled=True,
+        environment="simulation",
+        options={"execution_backend": "local_paper", "initial_equity": "100000"},
+    )
+    with SaxoLiveRouteDriver(
+        manifest=m,
+        descriptor=stk_desc,
+        route_config=cfg,
+        event_sink=_sink,
+    ) as drv:
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="SAXO___STK",
+                symbol="Stock:211",
+                last_price=Decimal("240.00"),
+                bid_price=Decimal("239.90"),
+                ask_price=Decimal("240.00"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+
+        # 1. Missing stop_price on STOP_MARKET / STOP_LIMIT rejected
+        bad_stop = drv.send_single_write(
+            _grant_for(drv, account_id="saxo-paper-1"),
+            "place_order",
+            OrderRequest(
+                symbol="Stock:211",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_MARKET,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+            ),
+        )
+        assert bad_stop.status == WriteStatus.DEFINITE_REJECT
+        assert bad_stop.error_code == "InvalidOrderPrice"
+
+        # 2. Place resting BUY LIMIT at 235.00 and reject duplicate active client_order_id
+        place_lim = drv.send_single_write(
+            _grant_for(drv, account_id="saxo-paper-1", client_order_id="paper-lim-1"),
+            "place_order",
+            OrderRequest(
+                symbol="Stock:211",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("235.00"),
+                client_order_id="paper-lim-1",
+            ),
+        )
+        assert place_lim.status == WriteStatus.SENT
+        assert place_lim.order is not None
+        assert place_lim.order.status == OrderLifecycleStatus.OPEN
+        lim_oid = place_lim.order.order_id
+
+        dup_lim = drv.send_single_write(
+            _grant_for(drv, account_id="saxo-paper-1", client_order_id="paper-lim-1"),
+            "place_order",
+            OrderRequest(
+                symbol="Stock:211",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("5"),
+                quantity_unit="shares",
+                price=Decimal("236.00"),
+                client_order_id="paper-lim-1",
+            ),
+        )
+        assert dup_lim.status == WriteStatus.DEFINITE_REJECT
+        assert dup_lim.error_code == "DuplicateClientOrderId"
+
+        # 3. Cancel with mismatched symbol rejects without canceling resting order
+        bad_cancel = drv.send_single_write(
+            _grant_for(drv, account_id="saxo-paper-1"),
+            "cancel_order",
+            CancelOrderRequest(symbol="Stock:1650", order_id=lim_oid),
+        )
+        assert bad_cancel.status == WriteStatus.DEFINITE_REJECT
+        assert bad_cancel.error_code == "ORDER_SYMBOL_MISMATCH"
+        assert len(drv.fetch_open_orders("saxo-paper-1")) == 1
+
+        # 4. Amend resting BUY LIMIT to 241.00 (>= ask 240.00) -> immediate FILLED at 240.00
+        amend_cross = drv.send_single_write(
+            _grant_for(drv, account_id="saxo-paper-1"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="Stock:211",
+                order_id=lim_oid,
+                new_price=Decimal("241.00"),
+            ),
+        )
+        assert amend_cross.status == WriteStatus.SENT
+        assert amend_cross.order is not None
+        assert amend_cross.order.status == OrderLifecycleStatus.FILLED
+        assert amend_cross.order.avg_fill_price == Decimal("240.00")
+        assert len(drv.fetch_open_orders("saxo-paper-1")) == 0
+        fills_now, _cur = drv.fetch_fills("saxo-paper-1")
+        assert len(fills_now) == 1 and fills_now[0].price == Decimal("240.00")
+        assert any(isinstance(e, FillSnapshot) for e in emitted_events)
+
+        # 5. Two-stage STOP_LIMIT: stop_price=245.00, limit price=245.50
+        sl_out = drv.send_single_write(
+            _grant_for(drv, account_id="saxo-paper-1", client_order_id="paper-sl-1"),
+            "place_order",
+            OrderRequest(
+                symbol="Stock:211",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                stop_price=Decimal("245.00"),
+                price=Decimal("245.50"),
+                client_order_id="paper-sl-1",
+            ),
+        )
+        assert sl_out.status == WriteStatus.SENT
+        assert sl_out.order is not None
+        assert sl_out.order.status == OrderLifecycleStatus.OPEN
+        sl_oid = sl_out.order.order_id
+
+        # Market gaps up to ask=247.00 (> stop 245.00 AND > limit 245.50): triggers, does NOT fill!
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="SAXO___STK",
+                symbol="Stock:211",
+                last_price=Decimal("247.00"),
+                bid_price=Decimal("246.90"),
+                ask_price=Decimal("247.00"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        resting_sl = drv.get_order("saxo-paper-1", "Stock:211", order_id=sl_oid)
+        assert resting_sl is not None
+        assert resting_sl.status == OrderLifecycleStatus.OPEN
+        assert resting_sl.venue_extensions.get("stop_triggered") is True
+
+        # Subsequent pullback to ask=245.20 (<= limit 245.50) fills at 245.20
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="SAXO___STK",
+                symbol="Stock:211",
+                last_price=Decimal("245.20"),
+                bid_price=Decimal("245.10"),
+                ask_price=Decimal("245.20"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        filled_sl = drv.get_order("saxo-paper-1", "Stock:211", order_id=sl_oid)
+        assert filled_sl is not None
+        assert filled_sl.status == OrderLifecycleStatus.FILLED
+        assert filled_sl.avg_fill_price == Decimal("245.20")
+
+
