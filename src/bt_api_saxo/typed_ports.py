@@ -15,6 +15,7 @@ Implements all 6 neutral L0 provider ports from `bt_api_base.contracts.ports`:
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from typing import Any
 
@@ -55,60 +56,66 @@ class SaxoAccountSessionAdapter(AccountSessionPort):
 
     def __init__(self, feed: SaxoRequestData) -> None:
         self._feed = feed
+        self._lock = threading.RLock()
         self._generation = 1
         self._verified_ok = False
 
     def bump_generation(self) -> int:
-        self._generation += 1
-        self._verified_ok = False
-        return self._generation
+        with self._lock:
+            self._generation += 1
+            self._verified_ok = False
+            return self._generation
 
     def session_generation(self) -> int:
-        return self._generation
+        with self._lock:
+            return self._generation
 
     def refresh_and_bump(self) -> bool:
         """Refresh OAuth `access_token` via `POST /token` and increment `session_generation`."""
-        if self._feed.is_closed or not self._feed.has_refresh_token():
-            self._verified_ok = False
-            return False
-        try:
-            resp = self._feed.refresh_access_token()
-            raw = resp.get_input_data()
-            ok = (
-                isinstance(raw, Mapping)
-                and is_saxo_payload_success(raw)
-                and bool(raw.get("access_token"))
-            )
-            if ok:
-                self._generation += 1
-            self._verified_ok = ok
-            return ok
-        except Exception:
-            self._verified_ok = False
-            return False
+        with self._lock:
+            if self._feed.is_closed or not self._feed.has_refresh_token():
+                self._verified_ok = False
+                return False
+            try:
+                resp = self._feed.refresh_access_token()
+                raw = resp.get_input_data()
+                ok = (
+                    isinstance(raw, Mapping)
+                    and is_saxo_payload_success(raw)
+                    and bool(raw.get("access_token"))
+                )
+                if ok:
+                    self._generation += 1
+                self._verified_ok = ok
+                return ok
+            except Exception:
+                self._verified_ok = False
+                return False
 
     def verify_once(self) -> bool:
-        if self._feed.is_closed or not self._feed.has_credentials():
-            self._verified_ok = False
-            return False
-        try:
-            resp = self._feed.get_client_me()
-            raw = resp.get_input_data()
-            ok = (
-                isinstance(raw, Mapping)
-                and is_saxo_payload_success(raw)
-                and bool(raw.get("ClientKey"))
-            )
-            self._verified_ok = ok
-            return ok
-        except Exception:
-            self._verified_ok = False
-            return False
+        with self._lock:
+            if self._feed.is_closed or not self._feed.has_credentials():
+                self._verified_ok = False
+                return False
+            try:
+                resp = self._feed.get_client_me()
+                raw = resp.get_input_data()
+                ok = (
+                    isinstance(raw, Mapping)
+                    and is_saxo_payload_success(raw)
+                    and bool(raw.get("ClientKey"))
+                )
+                self._verified_ok = ok
+                return ok
+            except Exception:
+                self._verified_ok = False
+                return False
 
     def is_ready(self) -> bool:
-        if self._feed.is_closed or not self._feed.has_credentials():
-            return False
-        return self._verified_ok
+        with self._lock:
+            if self._feed.is_closed or not self._feed.has_credentials():
+                return False
+            return self._verified_ok
 
 
 class SaxoMarketSessionAdapter(MarketSessionProviderPort):

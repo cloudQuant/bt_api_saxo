@@ -272,6 +272,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
             self._codec = SaxoSymbolCodec(codec_mt)
             self._wire_local = threading.local()
             self._session_lock = threading.RLock()
+            self._oauth_refresh_lock = threading.RLock()
             self._is_closed = False
             self._connected = True
         except BaseException:
@@ -284,7 +285,8 @@ class SaxoRequestData(Feed, RestFeedMixin):
 
     @property
     def credential_binding(self) -> CredentialBinding:
-        return self._credential_binding
+        with self._session_lock:
+            return self._credential_binding
 
     @property
     def environment(self) -> SaxoEnvironment:
@@ -296,7 +298,8 @@ class SaxoRequestData(Feed, RestFeedMixin):
 
     @property
     def is_closed(self) -> bool:
-        return self._is_closed
+        with self._session_lock:
+            return self._is_closed
 
     @property
     def access_token(self) -> str:
@@ -320,15 +323,18 @@ class SaxoRequestData(Feed, RestFeedMixin):
 
     @property
     def app_key(self) -> str:
-        return str(self._credential_binding.extra_secrets.get("app_key") or "").strip()
+        with self._session_lock:
+            return str(self._credential_binding.extra_secrets.get("app_key") or "").strip()
 
     @property
     def app_secret(self) -> str:
-        return str(self._credential_binding.extra_secrets.get("app_secret") or "").strip()
+        with self._session_lock:
+            return str(self._credential_binding.extra_secrets.get("app_secret") or "").strip()
 
     @property
     def redirect_uri(self) -> str:
-        return str(self._credential_binding.public_metadata.get("redirect_uri") or "").strip()
+        with self._session_lock:
+            return str(self._credential_binding.public_metadata.get("redirect_uri") or "").strip()
 
     def register_display_symbol(self, display_symbol: str, canonical_symbol: str) -> None:
         self._codec.register_display_symbol(display_symbol, canonical_symbol)
@@ -340,17 +346,17 @@ class SaxoRequestData(Feed, RestFeedMixin):
         return asset_type, uic, canon
 
     def has_credentials(self) -> bool:
-        if self._is_closed:
-            return False
         with self._session_lock:
+            if self._is_closed:
+                return False
             return bool(self._token_state.access_token) and (
                 not self._token_state.is_access_token_expired()
             )
 
     def has_refresh_token(self) -> bool:
-        if self._is_closed:
-            return False
         with self._session_lock:
+            if self._is_closed:
+                return False
             has_rt = bool(self._token_state.refresh_token) and (
                 not self._token_state.is_refresh_token_expired()
             )
@@ -358,23 +364,27 @@ class SaxoRequestData(Feed, RestFeedMixin):
             return has_rt and has_flow
 
     def is_connected(self) -> bool:
-        return self._connected and not self._is_closed
+        with self._session_lock:
+            return self._connected and not self._is_closed
 
     def connect(self) -> None:
-        if self._is_closed:
-            raise ContractError("[SAXO] Cannot reconnect a closed SaxoRequestData instance")
-        self._connected = True
+        with self._session_lock:
+            if self._is_closed:
+                raise ContractError("[SAXO] Cannot reconnect a closed SaxoRequestData instance")
+            self._connected = True
 
     def disconnect(self) -> None:
-        self._connected = False
-        self._is_closed = True
+        with self._session_lock:
+            self._connected = False
+            self._is_closed = True
         self.http_engine.close()
         self.auth_http_engine.close()
         super().disconnect()
 
     async def aclose(self) -> None:
-        self._connected = False
-        self._is_closed = True
+        with self._session_lock:
+            self._connected = False
+            self._is_closed = True
         self.http_engine.close()
         self.auth_http_engine.close()
         await self.async_http_engine.aclose()
@@ -471,7 +481,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
         normalize_func: Callable[[Any, dict[str, Any]], tuple[Any, bool | None]] | None = None,
     ) -> RequestData:
         """Execute a synchronous Saxo OpenAPI HTTP request via `HttpEngine`."""
-        if self._is_closed:
+        if self.is_closed:
             raise ContractError("[SAXO] SaxoRequestData is already closed")
         if endpoint_key_or_path in self._params.rest_paths:
             resolved_method = (method or self._params.get_rest_method(endpoint_key_or_path)).upper()
@@ -527,7 +537,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
         normalize_func: Callable[[Any, dict[str, Any]], tuple[Any, bool | None]] | None = None,
     ) -> RequestData:
         """Execute an asynchronous Saxo OpenAPI HTTP request via `AsyncHttpEngine`."""
-        if self._is_closed:
+        if self.is_closed:
             raise ContractError("[SAXO] SaxoRequestData is already closed")
         if endpoint_key_or_path in self._params.rest_paths:
             resolved_method = (method or self._params.get_rest_method(endpoint_key_or_path)).upper()
@@ -618,51 +628,54 @@ class SaxoRequestData(Feed, RestFeedMixin):
         code_verifier: str | None = None,
     ) -> RequestData:
         """Exchange OAuth `code` via `POST {auth_base}/token` (Confidential or PKCE `S256`)."""
-        if self._is_closed:
-            raise ContractError("[SAXO] SaxoRequestData is already closed")
-        eff_verifier = (
-            code_verifier if code_verifier is not None else (self._last_pkce_verifier or None)
-        )
-        req = build_oauth_token_exchange_request(
-            code=code,
-            app_key=str(app_key or self.app_key),
-            redirect_uri=str(redirect_uri or self.redirect_uri),
-            environment=self._environment,
-            app_secret=(app_secret if app_secret is not None else (self.app_secret or None)),
-            code_verifier=eff_verifier,
-            custom_auth_url=self._profile.auth_base_url,
-        )
-        spec = EndpointSpec(
-            method="POST",
-            path="/token",
-            operation_kind="write",
-            encoding="form",
-            signed=False,
-        )
-        raw_resp = self.auth_http_engine.request(
-            spec,
-            body=req.form_body,
-            headers=req.headers,
-        )
-        if (
-            isinstance(raw_resp, Mapping)
-            and is_saxo_payload_success(raw_resp)
-            and raw_resp.get("access_token")
-        ):
-            state = SaxoTokenState.from_token_payload(raw_resp)
-            self._update_tokens_and_metadata(
-                token_state=state,
-                code_verifier=eff_verifier,
+        with self._oauth_refresh_lock:
+            if self.is_closed:
+                raise ContractError("[SAXO] SaxoRequestData is already closed")
+            with self._session_lock:
+                stored_verifier = self._last_pkce_verifier
+            eff_verifier = (
+                code_verifier if code_verifier is not None else (stored_verifier or None)
             )
-        return RequestData(
-            raw_resp,
-            {
-                "exchange_name": self.exchange_name,
-                "asset_type": self.asset_type,
-                "environment": self._environment,
-                "request_type": "oauth_exchange_code",
-            },
-        )
+            req = build_oauth_token_exchange_request(
+                code=code,
+                app_key=str(app_key or self.app_key),
+                redirect_uri=str(redirect_uri or self.redirect_uri),
+                environment=self._environment,
+                app_secret=(app_secret if app_secret is not None else (self.app_secret or None)),
+                code_verifier=eff_verifier,
+                custom_auth_url=self._profile.auth_base_url,
+            )
+            spec = EndpointSpec(
+                method="POST",
+                path="/token",
+                operation_kind="write",
+                encoding="form",
+                signed=False,
+            )
+            raw_resp = self.auth_http_engine.request(
+                spec,
+                body=req.form_body,
+                headers=req.headers,
+            )
+            if (
+                isinstance(raw_resp, Mapping)
+                and is_saxo_payload_success(raw_resp)
+                and raw_resp.get("access_token")
+            ):
+                state = SaxoTokenState.from_token_payload(raw_resp)
+                self._update_tokens_and_metadata(
+                    token_state=state,
+                    code_verifier=eff_verifier,
+                )
+            return RequestData(
+                raw_resp,
+                {
+                    "exchange_name": self.exchange_name,
+                    "asset_type": self.asset_type,
+                    "environment": self._environment,
+                    "request_type": "oauth_exchange_code",
+                },
+            )
 
     def refresh_access_token(
         self,
@@ -673,49 +686,52 @@ class SaxoRequestData(Feed, RestFeedMixin):
         code_verifier: str | None = None,
     ) -> RequestData:
         """Refresh `access_token` via `POST {auth_base}/token` (`grant_type=refresh_token`)."""
-        if self._is_closed:
-            raise ContractError("[SAXO] SaxoRequestData is already closed")
-        eff_rt = str(refresh_token or self.refresh_token).strip()
-        eff_verifier = (
-            code_verifier if code_verifier is not None else (self._last_pkce_verifier or None)
-        )
-        req = build_oauth_refresh_token_request(
-            refresh_token=eff_rt,
-            app_key=(app_key if app_key is not None else (self.app_key or None)),
-            app_secret=(app_secret if app_secret is not None else (self.app_secret or None)),
-            code_verifier=eff_verifier,
-            redirect_uri=self.redirect_uri or None,
-            environment=self._environment,
-            custom_auth_url=self._profile.auth_base_url,
-        )
-        spec = EndpointSpec(
-            method="POST",
-            path="/token",
-            operation_kind="write",
-            encoding="form",
-            signed=False,
-        )
-        raw_resp = self.auth_http_engine.request(
-            spec,
-            body=req.form_body,
-            headers=req.headers,
-        )
-        if (
-            isinstance(raw_resp, Mapping)
-            and is_saxo_payload_success(raw_resp)
-            and raw_resp.get("access_token")
-        ):
-            state = SaxoTokenState.from_token_payload(raw_resp, fallback_refresh_token=eff_rt)
-            self._update_tokens_and_metadata(token_state=state)
-        return RequestData(
-            raw_resp,
-            {
-                "exchange_name": self.exchange_name,
-                "asset_type": self.asset_type,
-                "environment": self._environment,
-                "request_type": "oauth_refresh_token",
-            },
-        )
+        with self._oauth_refresh_lock:
+            if self.is_closed:
+                raise ContractError("[SAXO] SaxoRequestData is already closed")
+            eff_rt = str(refresh_token or self.refresh_token).strip()
+            with self._session_lock:
+                stored_verifier = self._last_pkce_verifier
+            eff_verifier = (
+                code_verifier if code_verifier is not None else (stored_verifier or None)
+            )
+            req = build_oauth_refresh_token_request(
+                refresh_token=eff_rt,
+                app_key=(app_key if app_key is not None else (self.app_key or None)),
+                app_secret=(app_secret if app_secret is not None else (self.app_secret or None)),
+                code_verifier=eff_verifier,
+                redirect_uri=self.redirect_uri or None,
+                environment=self._environment,
+                custom_auth_url=self._profile.auth_base_url,
+            )
+            spec = EndpointSpec(
+                method="POST",
+                path="/token",
+                operation_kind="write",
+                encoding="form",
+                signed=False,
+            )
+            raw_resp = self.auth_http_engine.request(
+                spec,
+                body=req.form_body,
+                headers=req.headers,
+            )
+            if (
+                isinstance(raw_resp, Mapping)
+                and is_saxo_payload_success(raw_resp)
+                and raw_resp.get("access_token")
+            ):
+                state = SaxoTokenState.from_token_payload(raw_resp, fallback_refresh_token=eff_rt)
+                self._update_tokens_and_metadata(token_state=state)
+            return RequestData(
+                raw_resp,
+                {
+                    "exchange_name": self.exchange_name,
+                    "asset_type": self.asset_type,
+                    "environment": self._environment,
+                    "request_type": "oauth_refresh_token",
+                },
+            )
 
     # ------------------------------------------------------------------
     # Root Session, User, Client & Account Identity Endpoints

@@ -772,4 +772,80 @@ def test_bhs07_paper_short_collateral_mtm_equity_and_amend_validation() -> None:
         assert bad_lot_amend.error_code == "AmountBelowMinimumLotSize"
 
 
+def test_bhs08_thread_safety_codec_session_adapter_and_oauth_refresh_serialization() -> None:
+    """BHS-08: Verify concurrent display-symbol registration & single-use OAuth refresh locking."""
+    import threading
+    import urllib.parse
+    from concurrent.futures import ThreadPoolExecutor
+
+    import httpx
+
+    from bt_api_saxo.symbol_codec import SaxoSymbolCodec
+    from bt_api_saxo.typed_ports import SaxoAccountSessionAdapter
+
+    # 1. Concurrent register_display_symbol + to_canonical_symbol / to_instrument_id
+    codec = SaxoSymbolCodec("STK")
+    codec.register_display_symbol("AAPL:xnas", "Stock:211")
+
+    def _codec_worker(idx: int) -> str:
+        for step in range(25):
+            uic = 1000 + idx * 30 + step
+            sym = f"SYM{idx}_{step}:xnas"
+            codec.register_display_symbol(sym, f"Stock:{uic}")
+            assert codec.to_canonical_symbol(sym) == f"Stock:{uic}"
+            assert codec.to_instrument_id("AAPL:xnas").conid == 211
+        return "ok"
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_codec_worker, range(8)))
+    assert results == ["ok"] * 8
+
+    # 2. Single-use rotating refresh_token transport: concurrent refresh_and_bump must serialize!
+    tok_lock = threading.Lock()
+    active_rt = ["rt_step_0"]
+    seq = [0]
+
+    def _rotating_oauth_handler(request: httpx.Request) -> httpx.Response:
+        form = dict(urllib.parse.parse_qsl(request.content.decode("utf-8")))
+        with tok_lock:
+            if form.get("refresh_token") != active_rt[0]:
+                return httpx.Response(400, json={"error": "invalid_grant"})
+            seq[0] += 1
+            next_rt = f"rt_step_{seq[0]}"
+            next_at = f"at_step_{seq[0]}"
+            active_rt[0] = next_rt
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": next_at,
+                    "token_type": "bearer",
+                    "expires_in": 1200,
+                    "refresh_token": next_rt,
+                    "refresh_token_expires_in": 3600,
+                },
+            )
+
+    rotating_transport = httpx.MockTransport(_rotating_oauth_handler)
+    feed = SaxoRequestDataStock(
+        environment="simulation",
+        access_token="at_step_0",
+        refresh_token="rt_step_0",
+        app_key="app_01",
+        app_secret="sec_01",
+        transport=rotating_transport,
+        auth_transport=rotating_transport,
+    )
+    adapter = SaxoAccountSessionAdapter(feed)
+    try:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            outcomes = list(pool.map(lambda _: adapter.refresh_and_bump(), range(6)))
+        assert outcomes == [True] * 6
+        assert adapter.session_generation() == 7
+        assert feed.refresh_token == "rt_step_6"
+        assert feed.access_token == "at_step_6"
+    finally:
+        feed.disconnect()
+
+
+
 

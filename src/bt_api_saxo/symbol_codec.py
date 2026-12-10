@@ -20,6 +20,7 @@ Canonical symbol grammar in `bt_api_saxo`:
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 
@@ -160,6 +161,7 @@ class SaxoSymbolCodec(SymbolCodecPort):
             raise ContractError(f"[SAXO] Unsupported SaxoSymbolCodec market_type: {market_type!r}")
         self.venue: str = "SAXO"
         self.market_type: str = norm_mt
+        self._lock = threading.RLock()
         self._display_map: dict[str, str] = {
             str(k).strip().upper(): str(v).strip()
             for k, v in (display_symbol_map or {}).items()
@@ -172,17 +174,18 @@ class SaxoSymbolCodec(SymbolCodecPort):
         canon = f"{asset_type}:{uic}"
         clean_disp = str(display_symbol or "").strip().upper()
         if clean_disp:
-            existing = self._display_map.get(clean_disp)
-            existing_at = existing.split(":", 1)[0] if existing and ":" in existing else ""
-            if not (
-                existing_at in _PRIMARY_SPOT_ASSET_TYPES
-                and asset_type not in _PRIMARY_SPOT_ASSET_TYPES
-            ):
-                self._display_map[clean_disp] = canon
-            if ":" in clean_disp:
-                ticker_only = clean_disp.split(":", 1)[0].strip()
-                if ticker_only:
-                    self._display_map.setdefault(ticker_only, canon)
+            with self._lock:
+                existing = self._display_map.get(clean_disp)
+                existing_at = existing.split(":", 1)[0] if existing and ":" in existing else ""
+                if not (
+                    existing_at in _PRIMARY_SPOT_ASSET_TYPES
+                    and asset_type not in _PRIMARY_SPOT_ASSET_TYPES
+                ):
+                    self._display_map[clean_disp] = canon
+                if ":" in clean_disp:
+                    ticker_only = clean_disp.split(":", 1)[0].strip()
+                    if ticker_only:
+                        self._display_map.setdefault(ticker_only, canon)
 
     def _catalog_lookup(
         self,
@@ -206,10 +209,11 @@ class SaxoSymbolCodec(SymbolCodecPort):
         return None
 
     def to_canonical_symbol(self, native_symbol: str) -> str:
-        asset_type, uic = parse_saxo_symbol(
-            native_symbol,
-            display_symbol_map=self._display_map,
-        )
+        with self._lock:
+            asset_type, uic = parse_saxo_symbol(
+                native_symbol,
+                display_symbol_map=self._display_map,
+            )
         return f"{asset_type}:{uic}"
 
     def to_native_symbol(self, canonical_symbol: str) -> str:
@@ -224,7 +228,8 @@ class SaxoSymbolCodec(SymbolCodecPort):
         matched = self._catalog_lookup(symbol, catalog)
         if matched is not None:
             return matched.instrument_id
-        asset_type, uic = parse_saxo_symbol(symbol, display_symbol_map=self._display_map)
+        with self._lock:
+            asset_type, uic = parse_saxo_symbol(symbol, display_symbol_map=self._display_map)
         canon = f"{asset_type}:{uic}"
         return InstrumentId(
             venue=self.venue,
