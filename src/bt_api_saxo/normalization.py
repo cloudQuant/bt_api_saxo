@@ -148,6 +148,7 @@ __all__ = [
     "resolve_saxo_order_type",
     "to_decimal",
     "validate_saxo_quantity_unit",
+    "validate_saxo_quantity_unit_value",
 ]
 
 
@@ -325,12 +326,16 @@ def build_saxo_normalization_spec(route: str = "SAXO___STK") -> VenueNormalizati
     )
 
 
-def validate_saxo_quantity_unit(route: str, request: OrderRequest) -> None:
-    """Validate `OrderRequest.quantity_unit` against target Saxo `AssetType`."""
+def validate_saxo_quantity_unit_value(
+    route: str,
+    symbol: str,
+    quantity_unit: str,
+) -> None:
+    """Validate `quantity_unit` against target Saxo `AssetType` for orders and amendments."""
     norm_route = str(route or "SAXO___STK").strip().upper()
     market_type = norm_route.split("___", 1)[1] if "___" in norm_route else "STK"
     try:
-        asset_type, _uic = parse_saxo_symbol(request.symbol)
+        asset_type, _uic = parse_saxo_symbol(symbol)
     except Exception:
         asset_type = "FxSpot" if market_type == "FX" else "Stock"
 
@@ -341,11 +346,16 @@ def validate_saxo_quantity_unit(route: str, request: OrderRequest) -> None:
         allowed.add("contracts")
     if expected_primary == "base":
         allowed.add("base")
-    if request.quantity_unit not in allowed:
+    if quantity_unit not in allowed:
         raise UnsupportedQuantityConversionError(
-            f"[{norm_route}] Unsupported quantity_unit={request.quantity_unit!r} for "
+            f"[{norm_route}] Unsupported quantity_unit={quantity_unit!r} for "
             f"Saxo AssetType={asset_type!r}; allowed: {sorted(allowed)}"
         )
+
+
+def validate_saxo_quantity_unit(route: str, request: OrderRequest) -> None:
+    """Validate `OrderRequest.quantity_unit` against target Saxo `AssetType`."""
+    validate_saxo_quantity_unit_value(route, request.symbol, request.quantity_unit)
 
 
 def resolve_order_amount(request: OrderRequest, spec: InstrumentSpec | None = None) -> Decimal:

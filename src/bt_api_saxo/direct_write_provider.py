@@ -72,6 +72,7 @@ from bt_api_saxo.normalization import (
     resolve_order_amount,
     to_decimal,
     validate_saxo_quantity_unit,
+    validate_saxo_quantity_unit_value,
 )
 from bt_api_saxo.symbol_codec import (
     SaxoSymbolCodec,
@@ -304,6 +305,10 @@ def project_saxo_order_snapshot(
     dur = as_mapping(row.get("Duration"), fallback=as_mapping(row.get("OrderDuration")))
     if dur.get("DurationType"):
         extensions["duration_type"] = str(dur["DurationType"])
+    if dur.get("ExpirationDateTime"):
+        extensions["expiration_date_time"] = str(dur["ExpirationDateTime"])
+    if px_raw not in (None, ""):
+        extensions["saxo_order_price"] = str(to_decimal(px_raw, "0"))
     if row.get("StopLimitPrice") is not None:
         extensions["stop_limit_price"] = str(to_decimal(row["StopLimitPrice"], "0"))
     if row.get("TrailingStopDistanceToMarket") is not None:
@@ -497,6 +502,53 @@ class SaxoDirectWriteProvider:
                     ev_acct = (evicted_snap.account_id, evicted_coid)
                     if self._order_id_by_acct_coid.get(ev_acct) == evicted_oid:
                         self._order_id_by_acct_coid.pop(ev_acct, None)
+
+    def _record_coid_alias(
+        self,
+        *,
+        oid_str: str,
+        coid_str: str,
+        account_id: str,
+    ) -> None:
+        clean_alias = _clean_id(coid_str)
+        if not clean_alias:
+            return
+        with self._lock:
+            self._order_id_by_coid[clean_alias] = oid_str
+            self._order_id_by_coid.move_to_end(clean_alias)
+            acct_key = (account_id, clean_alias)
+            self._order_id_by_acct_coid[acct_key] = oid_str
+            self._order_id_by_acct_coid.move_to_end(acct_key)
+
+    @staticmethod
+    def _extract_body_order_extensions(
+        body_row: Mapping[str, Any],
+        *,
+        order_relation: str | None = None,
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if body_row.get("OrderType"):
+            out["saxo_order_type"] = str(body_row["OrderType"])
+        if body_row.get("OrderPrice") is not None:
+            out["saxo_order_price"] = str(to_decimal(body_row["OrderPrice"], "0"))
+        if body_row.get("StopLimitPrice") is not None:
+            out["stop_limit_price"] = str(to_decimal(body_row["StopLimitPrice"], "0"))
+        if body_row.get("TrailingStopDistanceToMarket") is not None:
+            out["trailing_stop_distance_to_market"] = str(
+                to_decimal(body_row["TrailingStopDistanceToMarket"], "0")
+            )
+        if body_row.get("TrailingStopStep") is not None:
+            out["trailing_stop_step"] = str(to_decimal(body_row["TrailingStopStep"], "0"))
+        if body_row.get("AccountKey"):
+            out["account_key"] = str(body_row["AccountKey"])
+        dur_map = as_mapping(body_row.get("OrderDuration"))
+        if dur_map.get("DurationType"):
+            out["duration_type"] = str(dur_map["DurationType"])
+        if dur_map.get("ExpirationDateTime"):
+            out["expiration_date_time"] = str(dur_map["ExpirationDateTime"])
+        if order_relation:
+            out["order_relation"] = order_relation
+        return out
 
     def _redact(self, msg: object) -> str:
         return redact_saxo_sensitive_data(str(msg), self._feed.credential_binding)
@@ -778,21 +830,56 @@ class SaxoDirectWriteProvider:
                 "Saxo POST /trade/v2/orders response omitted OrderId",
             )
 
-        extra_ext: dict[str, Any] = {}
-        if order_body.get("OrderType"):
-            extra_ext["saxo_order_type"] = str(order_body["OrderType"])
-        if order_body.get("StopLimitPrice") is not None:
-            extra_ext["stop_limit_price"] = str(order_body["StopLimitPrice"])
-        if order_body.get("TrailingStopDistanceToMarket") is not None:
-            extra_ext["trailing_stop_distance_to_market"] = str(
-                order_body["TrailingStopDistanceToMarket"]
+        eff_unit_out: QuantityUnit = (
+            spec.native_quantity_unit
+            if (
+                spec is not None
+                and request.quantity_unit == "lots"
+                and spec.native_quantity_unit != "lots"
             )
-        if order_body.get("TrailingStopStep") is not None:
-            extra_ext["trailing_stop_step"] = str(order_body["TrailingStopStep"])
-        if "oco_orders" in ext:
-            extra_ext["order_relation"] = "Oco"
-        elif "related_orders" in ext:
-            extra_ext["order_relation"] = "IfDoneMaster"
+            else request.quantity_unit
+        )
+
+        is_standalone_oco = "Uic" not in order_body and isinstance(order_body.get("Orders"), list)
+        rel_kind = (
+            "Oco"
+            if is_standalone_oco
+            else ("IfDoneMaster" if "related_orders" in ext else None)
+        )
+        body_legs = (
+            [lg for lg in order_body["Orders"] if isinstance(lg, Mapping)]
+            if isinstance(order_body.get("Orders"), list)
+            else []
+        )
+        resp_legs = (
+            [lg for lg in payload["Orders"] if isinstance(lg, Mapping)]
+            if isinstance(payload.get("Orders"), list)
+            else []
+        )
+
+        primary_body: Mapping[str, Any] = (
+            body_legs[0] if (is_standalone_oco and body_legs) else order_body
+        )
+        extra_ext = self._extract_body_order_extensions(primary_body, order_relation=rel_kind)
+
+        primary_side: OrderSide = request.side
+        primary_otype: OrderType = request.order_type
+        primary_qty = amount_dec
+        primary_px = request.price or request.stop_price
+        if is_standalone_oco and body_legs:
+            leg0 = body_legs[0]
+            primary_side = (
+                OrderSide.SELL
+                if str(leg0.get("BuySell") or "").strip().upper() == "SELL"
+                else OrderSide.BUY
+            )
+            primary_otype = _map_saxo_to_l0_order_type(leg0.get("OrderType"), request.order_type)
+            if leg0.get("Amount") is not None:
+                primary_qty = to_decimal(leg0["Amount"], "0")
+            if leg0.get("StopLimitPrice") is not None:
+                primary_px = to_decimal(leg0["StopLimitPrice"], "0")
+            elif leg0.get("OrderPrice") is not None:
+                primary_px = to_decimal(leg0["OrderPrice"], "0")
 
         snap = project_saxo_order_snapshot(
             payload,
@@ -803,11 +890,11 @@ class SaxoDirectWriteProvider:
             fallback_order_id=oid,
             client_order_id=coid,
             strategy_id=request.strategy_id,
-            fallback_side=request.side,
-            fallback_order_type=request.order_type,
-            fallback_qty=amount_dec,
-            fallback_quantity_unit=request.quantity_unit,
-            fallback_price=request.price or request.stop_price,
+            fallback_side=primary_side,
+            fallback_order_type=primary_otype,
+            fallback_qty=primary_qty,
+            fallback_quantity_unit=eff_unit_out,
+            fallback_price=primary_px,
             fallback_filled_qty=Decimal("0"),
             position_effect=request.position_effect,
             force_status=OrderLifecycleStatus.SUBMITTED,
@@ -820,6 +907,76 @@ class SaxoDirectWriteProvider:
             snap=snap,
             strategy_id=request.strategy_id,
         )
+        if is_standalone_oco and body_legs:
+            leg0_ref = _clean_id(body_legs[0].get("ExternalReference"))
+            if leg0_ref and leg0_ref != coid:
+                self._record_coid_alias(
+                    oid_str=oid,
+                    coid_str=leg0_ref,
+                    account_id=native_id.account_id,
+                )
+
+        # Index secondary OCO legs (idx >= 1) and attached bracket slave legs (`IfDoneSlave`)
+        start_idx = 1 if is_standalone_oco else 0
+        child_rel = "Oco" if is_standalone_oco else "IfDoneSlave"
+        all_rel_ids = tuple(dict.fromkeys([oid, *related_ids]))
+        for idx in range(start_idx, min(len(body_legs), len(resp_legs))):
+            leg_body = body_legs[idx]
+            leg_resp = resp_legs[idx]
+            leg_oid = _clean_id(leg_resp.get("OrderId"))
+            if not leg_oid or leg_oid == oid:
+                continue
+            leg_ext_ref = _clean_id(leg_body.get("ExternalReference"))
+            leg_coid = leg_ext_ref or f"{coid}:leg{idx + 1}"
+            leg_side = (
+                OrderSide.SELL
+                if str(leg_body.get("BuySell") or "").strip().upper() == "SELL"
+                else OrderSide.BUY
+            )
+            leg_otype = _map_saxo_to_l0_order_type(leg_body.get("OrderType"), OrderType.LIMIT)
+            leg_qty = to_decimal(leg_body.get("Amount"), "0")
+            leg_px: Decimal | None = None
+            if leg_body.get("StopLimitPrice") is not None:
+                leg_px = to_decimal(leg_body["StopLimitPrice"], "0")
+            elif leg_body.get("OrderPrice") is not None:
+                leg_px = to_decimal(leg_body["OrderPrice"], "0")
+            leg_sym = canon_sym
+            if leg_body.get("AssetType") is not None and leg_body.get("Uic") is not None:
+                try:
+                    l_at = normalize_saxo_asset_type(str(leg_body["AssetType"]))
+                    leg_sym = self._codec.to_canonical_symbol(f"{l_at}:{int(leg_body['Uic'])}")
+                except Exception:
+                    leg_sym = canon_sym
+            leg_extra = self._extract_body_order_extensions(leg_body, order_relation=child_rel)
+            if all_rel_ids:
+                leg_extra["related_order_ids"] = all_rel_ids
+            leg_snap = project_saxo_order_snapshot(
+                leg_resp,
+                route=self.route,
+                account_id=native_id.account_id,
+                codec=self._codec,
+                symbol_fallback=leg_sym,
+                fallback_order_id=leg_oid,
+                client_order_id=leg_coid,
+                strategy_id=request.strategy_id,
+                fallback_side=leg_side,
+                fallback_order_type=leg_otype,
+                fallback_qty=leg_qty,
+                fallback_quantity_unit=eff_unit_out,
+                fallback_price=leg_px,
+                fallback_filled_qty=Decimal("0"),
+                position_effect=request.position_effect,
+                force_status=OrderLifecycleStatus.SUBMITTED,
+                is_place_ack=True,
+                extra_extensions=leg_extra,
+            )
+            self._record_tracked_order(
+                oid_str=leg_oid,
+                coid_str=leg_coid,
+                snap=leg_snap,
+                strategy_id=request.strategy_id,
+            )
+
         return WriteOutcome(
             status=WriteStatus.SENT,
             intent_id=grant.intent_id,
@@ -854,7 +1011,9 @@ class SaxoDirectWriteProvider:
 
         try:
             saxo_at, _uic, canon_sym = self._feed.resolve_symbol(request.symbol)
-        except ContractError as exc:
+            if request.quantity_unit is not None:
+                validate_saxo_quantity_unit_value(self.route, canon_sym, request.quantity_unit)
+        except (UnsupportedQuantityConversionError, ContractError) as exc:
             return self._reject(grant, native_id, "IllegalInstrumentId", exc)
 
         prior = self.lookup_tracked_order(
@@ -862,41 +1021,70 @@ class SaxoDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
+        prior_ext: Mapping[str, Any] = prior.venue_extensions if prior is not None else {}
         spec = self._spec_resolver(canon_sym) if self._spec_resolver is not None else None
         ext = request.venue_extensions
+        market_type = "FX" if self.route.endswith("___FX") else "STK"
+        default_unit = default_quantity_unit_for_asset_type(saxo_at, market_type=market_type)
 
-        eff_price = (
-            request.new_price
-            if request.new_price is not None
-            else (prior.price if prior is not None else None)
-        )
-        eff_qty = (
-            request.new_quantity
-            if request.new_quantity is not None
-            else (prior.quantity if prior is not None else None)
-        )
+        q_unit: QuantityUnit
+        eff_qty: Decimal | None
+        if request.new_quantity is not None:
+            raw_qty = request.new_quantity
+            if raw_qty <= Decimal("0"):
+                return self._reject(grant, native_id, "InvalidOrderSize", "Amended quantity <= 0")
+            in_unit: QuantityUnit = (
+                request.quantity_unit
+                if request.quantity_unit is not None
+                else (prior.quantity_unit if prior is not None else default_unit)
+            )
+            if (
+                in_unit == "lots"
+                and spec is not None
+                and spec.native_quantity_unit != "lots"
+            ):
+                eff_qty = raw_qty * spec.lot_size
+                q_unit = spec.native_quantity_unit
+            else:
+                eff_qty = raw_qty
+                q_unit = in_unit
+        else:
+            eff_qty = prior.quantity if prior is not None else None
+            q_unit = (
+                request.quantity_unit
+                if request.quantity_unit is not None
+                else (prior.quantity_unit if prior is not None else default_unit)
+            )
+
         if eff_qty is not None:
             if eff_qty <= Decimal("0"):
                 return self._reject(grant, native_id, "InvalidOrderSize", "Amended quantity <= 0")
-            if (
-                spec is not None
-                and spec.lot_size > Decimal("0")
-                and (eff_qty % spec.lot_size) != Decimal("0")
-            ):
-                return self._reject(
-                    grant,
-                    native_id,
-                    "AmountBelowMinimumLotSize",
-                    f"Amended quantity {eff_qty} is not aligned to lot_size {spec.lot_size}",
-                )
-
-        px_err = self._validate_price_against_spec(eff_price, None, spec)
-        if px_err is not None:
-            return self._reject(grant, native_id, px_err[0], px_err[1])
+            if spec is not None:
+                if eff_qty < spec.min_qty:
+                    return self._reject(
+                        grant,
+                        native_id,
+                        "AmountBelowMinimumLotSize",
+                        f"Amended quantity {eff_qty} is below min_qty {spec.min_qty}",
+                    )
+                if spec.lot_size > Decimal("0") and (eff_qty % spec.lot_size) != Decimal("0"):
+                    return self._reject(
+                        grant,
+                        native_id,
+                        "AmountBelowMinimumLotSize",
+                        f"Amended quantity {eff_qty} is not aligned to lot_size {spec.lot_size}",
+                    )
+                if spec.max_qty is not None and eff_qty > spec.max_qty:
+                    return self._reject(
+                        grant,
+                        native_id,
+                        "AmountExceedsMaximumOrderSize",
+                        f"Amended quantity {eff_qty} exceeds max_qty {spec.max_qty}",
+                    )
 
         saxo_otype = str(
             ext.get("saxo_order_type")
-            or (prior.venue_extensions.get("saxo_order_type") if prior is not None else "")
+            or prior_ext.get("saxo_order_type")
             or (
                 "StopLimit"
                 if (prior and prior.order_type == OrderType.STOP_LIMIT)
@@ -905,9 +1093,94 @@ class SaxoDirectWriteProvider:
         )
         dur_type = str(
             ext.get("duration_type")
-            or (prior.venue_extensions.get("duration_type") if prior is not None else "")
+            or prior_ext.get("duration_type")
             or TimeInForce.GTC.value
         )
+        eff_exp_dt = (
+            str(ext["expiration_date_time"])
+            if ext.get("expiration_date_time")
+            else (
+                str(prior_ext["expiration_date_time"])
+                if prior_ext.get("expiration_date_time")
+                else None
+            )
+        )
+        eff_acct_key = (
+            str(ext["account_key"])
+            if ext.get("account_key")
+            else (str(prior_ext["account_key"]) if prior_ext.get("account_key") else None)
+        )
+        eff_trail_dist = (
+            ext["trailing_stop_distance_to_market"]
+            if ext.get("trailing_stop_distance_to_market") is not None
+            else prior_ext.get("trailing_stop_distance_to_market")
+        )
+        eff_trail_step = (
+            ext["trailing_stop_step"]
+            if ext.get("trailing_stop_step") is not None
+            else prior_ext.get("trailing_stop_step")
+        )
+
+        is_stop_limit = saxo_otype.replace("_", "").replace("-", "").upper() == "STOPLIMIT"
+        eff_wire_price: Decimal | None
+        eff_stop_limit_px: Decimal | None = None
+        eff_snap_price: Decimal | None
+        try:
+            if is_stop_limit:
+                prior_wire_px = (
+                    to_decimal(prior_ext["saxo_order_price"], None)
+                    if prior_ext.get("saxo_order_price") is not None
+                    else None
+                )
+                prior_sl_px = (
+                    to_decimal(prior_ext["stop_limit_price"], None)
+                    if prior_ext.get("stop_limit_price") is not None
+                    else (prior.price if prior is not None else None)
+                )
+                if ext.get("trigger_price") is not None:
+                    eff_wire_price = to_decimal(ext["trigger_price"], None)
+                    eff_stop_limit_px = (
+                        to_decimal(ext["stop_limit_price"], None)
+                        if ext.get("stop_limit_price") is not None
+                        else (request.new_price if request.new_price is not None else prior_sl_px)
+                    )
+                elif ext.get("stop_limit_price") is not None:
+                    eff_stop_limit_px = to_decimal(ext["stop_limit_price"], None)
+                    eff_wire_price = (
+                        request.new_price
+                        if request.new_price is not None
+                        else (prior_wire_px if prior_wire_px is not None else prior_sl_px)
+                    )
+                elif prior_wire_px is not None and prior_sl_px is not None:
+                    eff_wire_price = prior_wire_px
+                    eff_stop_limit_px = (
+                        request.new_price if request.new_price is not None else prior_sl_px
+                    )
+                else:
+                    eff_wire_price = (
+                        request.new_price
+                        if request.new_price is not None
+                        else (prior.price if prior is not None else None)
+                    )
+                    eff_stop_limit_px = prior_sl_px
+                eff_snap_price = eff_stop_limit_px or eff_wire_price
+            else:
+                eff_wire_price = (
+                    request.new_price
+                    if request.new_price is not None
+                    else (
+                        to_decimal(prior_ext["saxo_order_price"], None)
+                        if prior_ext.get("saxo_order_price") is not None
+                        else (prior.price if prior is not None else None)
+                    )
+                )
+                eff_snap_price = eff_wire_price
+        except ContractError as exc:
+            return self._reject(grant, native_id, "InvalidRequest", exc)
+
+        px_err = self._validate_price_against_spec(eff_wire_price, eff_stop_limit_px, spec)
+        if px_err is not None:
+            return self._reject(grant, native_id, px_err[0], px_err[1])
 
         with self._feed.track_wire_entry() as wire_state:
             try:
@@ -916,17 +1189,13 @@ class SaxoDirectWriteProvider:
                     asset_type=saxo_at,
                     order_type=saxo_otype,
                     amount=eff_qty,
-                    price=eff_price,
-                    stop_limit_price=ext.get("stop_limit_price"),
-                    trailing_stop_distance=ext.get("trailing_stop_distance_to_market"),
-                    trailing_stop_step=ext.get("trailing_stop_step"),
+                    price=eff_wire_price,
+                    stop_limit_price=eff_stop_limit_px,
+                    trailing_stop_distance=eff_trail_dist,
+                    trailing_stop_step=eff_trail_step,
                     duration_type=dur_type,
-                    expiration_date_time=(
-                        str(ext["expiration_date_time"])
-                        if ext.get("expiration_date_time")
-                        else None
-                    ),
-                    account_key=(str(ext["account_key"]) if ext.get("account_key") else None),
+                    expiration_date_time=eff_exp_dt,
+                    account_key=eff_acct_key,
                 )
             except (WriteAdmissionDeniedError, CapabilityNotSupportedError):
                 raise
@@ -957,15 +1226,32 @@ class SaxoDirectWriteProvider:
             or (prior.strategy_id if prior is not None else None)
             or self.lookup_strategy_id(target_oid)
         )
-        q_unit: QuantityUnit = (
-            request.quantity_unit
-            if request.quantity_unit is not None
-            else (
-                prior.quantity_unit
-                if prior is not None
-                else default_quantity_unit_for_asset_type(saxo_at)
+        amend_extra_ext: dict[str, Any] = {
+            k: v
+            for k, v in prior_ext.items()
+            if k
+            in {
+                "order_relation",
+                "related_order_ids",
+            }
+        }
+        amend_extra_ext["saxo_order_type"] = saxo_otype
+        amend_extra_ext["duration_type"] = dur_type
+        if eff_exp_dt:
+            amend_extra_ext["expiration_date_time"] = eff_exp_dt
+        if eff_acct_key:
+            amend_extra_ext["account_key"] = eff_acct_key
+        if eff_wire_price is not None:
+            amend_extra_ext["saxo_order_price"] = str(eff_wire_price)
+        if eff_stop_limit_px is not None:
+            amend_extra_ext["stop_limit_price"] = str(eff_stop_limit_px)
+        if eff_trail_dist is not None:
+            amend_extra_ext["trailing_stop_distance_to_market"] = str(
+                to_decimal(eff_trail_dist, "0")
             )
-        )
+        if eff_trail_step is not None:
+            amend_extra_ext["trailing_stop_step"] = str(to_decimal(eff_trail_step, "0"))
+
         snap = project_saxo_order_snapshot(
             payload,
             route=self.route,
@@ -979,11 +1265,12 @@ class SaxoDirectWriteProvider:
             fallback_order_type=prior.order_type if prior is not None else OrderType.LIMIT,
             fallback_qty=eff_qty if eff_qty is not None else Decimal("0"),
             fallback_quantity_unit=q_unit,
-            fallback_price=eff_price,
+            fallback_price=eff_snap_price,
             fallback_filled_qty=prior.filled_quantity if prior is not None else Decimal("0"),
             fallback_avg_fill_price=prior.avg_fill_price if prior is not None else None,
             position_effect=prior.position_effect if prior is not None else PositionEffect.AUTO,
             force_status=prior.status if prior is not None else OrderLifecycleStatus.OPEN,
+            extra_extensions=amend_extra_ext,
         )
         self._record_tracked_order(
             oid_str=target_oid,

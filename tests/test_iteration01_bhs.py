@@ -230,3 +230,260 @@ def test_bhs04_route_asset_domain_isolation_and_terminal_order_audit_reconciliat
         assert filled_by_coid is not None
         assert filled_by_coid.order_id == "5008100"
         assert filled_by_coid.status == OrderLifecycleStatus.FILLED
+
+
+def test_bhs05_amend_lots_bounds_conditional_preservation_and_oco_indexing(
+    saxo_router: SaxoMockRouter,
+) -> None:
+    """BHS-05: Amend converts lots, enforces min/max qty, keeps StopLimit/Trailing, indexes OCO."""
+    import json
+    from dataclasses import replace
+    from decimal import Decimal
+
+    from bt_api_base.contracts.models import (
+        AmendOrderRequest,
+        CancelOrderRequest,
+        OrderRequest,
+        OrderSide,
+        OrderType,
+    )
+    from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
+
+    from bt_api_saxo.direct_write_provider import SaxoDirectWriteProvider
+    from bt_api_saxo.feeds.fx import SaxoRequestDataFx
+    from bt_api_saxo.symbol_codec import build_default_saxo_specs
+
+    def _grant(writer: SaxoDirectWriteProvider, coid: str | None = None) -> WriteAdmissionGrant:
+        nat = writer.reserve_native_identity(account_id="saxo-sim", client_order_id=coid)
+        return WriteAdmissionGrant(
+            intent_id=f"intent-{nat.client_order_id}",
+            route=writer.route,
+            session_generation=writer.current_session_generation(),
+            native_identity=nat,
+        )
+
+    fx_specs = build_default_saxo_specs("FX")
+    fx_specs["FxSpot:21"] = replace(
+        fx_specs["FxSpot:21"],
+        min_qty=Decimal("2000"),
+        lot_size=Decimal("1000"),
+        max_qty=Decimal("50000"),
+    )
+    fx_feed = SaxoRequestDataFx(
+        environment="simulation",
+        access_token="sim_tok_01",
+        account_key="Ak8mN3pQrStUvWxYz12345==",
+        transport=saxo_router.sync_transport,
+    )
+    fx_writer = SaxoDirectWriteProvider(
+        fx_feed,
+        route="SAXO___FX",
+        spec_resolver=fx_specs.get,
+    )
+    stk_specs = build_default_saxo_specs("STK")
+    stk_feed = SaxoRequestDataStock(
+        environment="simulation",
+        access_token="sim_tok_01",
+        account_key="Ak8mN3pQrStUvWxYz12345==",
+        transport=saxo_router.sync_transport,
+    )
+    stk_writer = SaxoDirectWriteProvider(
+        stk_feed,
+        route="SAXO___STK",
+        spec_resolver=stk_specs.get,
+    )
+    try:
+        # 1. FX lots placement (3 lots -> 3000 base) + lots amend (5 lots -> 5000 base)
+        p_out = fx_writer.send_single_write(
+            _grant(fx_writer, "fx-lots-1"),
+            "place_order",
+            OrderRequest(
+                symbol="FxSpot:21",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("3"),
+                quantity_unit="lots",
+                price=Decimal("1.08450"),
+                client_order_id="fx-lots-1",
+            ),
+        )
+        assert p_out.status == WriteStatus.SENT
+        assert p_out.order is not None
+        assert p_out.order.quantity == Decimal("3000")
+        assert p_out.order.quantity_unit == "base"
+
+        a_out = fx_writer.send_single_write(
+            _grant(fx_writer),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="FxSpot:21",
+                client_order_id="fx-lots-1",
+                new_quantity=Decimal("5"),
+                quantity_unit="lots",
+            ),
+        )
+        assert a_out.status == WriteStatus.SENT
+        assert a_out.order is not None
+        assert a_out.order.quantity == Decimal("5000")
+        assert a_out.order.quantity_unit == "base"
+        patch_body = json.loads(saxo_router.requests[-1].content.decode("utf-8"))
+        assert patch_body["Amount"] == 5000
+
+        # Reject below min_qty (1 lot = 1000 < 2000) and above max_qty (60 lots = 60000 > 50000)
+        rej_min = fx_writer.send_single_write(
+            _grant(fx_writer),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="FxSpot:21",
+                client_order_id="fx-lots-1",
+                new_quantity=Decimal("1"),
+                quantity_unit="lots",
+            ),
+        )
+        assert rej_min.status == WriteStatus.DEFINITE_REJECT
+        assert rej_min.error_code == "AmountBelowMinimumLotSize"
+
+        rej_max = fx_writer.send_single_write(
+            _grant(fx_writer),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="FxSpot:21",
+                client_order_id="fx-lots-1",
+                new_quantity=Decimal("60"),
+                quantity_unit="lots",
+            ),
+        )
+        assert rej_max.status == WriteStatus.DEFINITE_REJECT
+        assert rej_max.error_code == "AmountExceedsMaximumOrderSize"
+
+        # 2. StopLimit + GoodTillDate partial quantity amend preserves trigger OrderPrice,
+        #    StopLimitPrice, and ExpirationDateTime!
+        sl_out = stk_writer.send_single_write(
+            _grant(stk_writer, "sl-gtd-1"),
+            "place_order",
+            OrderRequest(
+                symbol="Stock:211",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                stop_price=Decimal("245.00"),
+                price=Decimal("246.50"),
+                client_order_id="sl-gtd-1",
+                venue_extensions={
+                    "duration_type": "GoodTillDate",
+                    "expiration_date_time": "2026-12-31T20:00:00Z",
+                },
+            ),
+        )
+        assert sl_out.status == WriteStatus.SENT
+        sl_amend = stk_writer.send_single_write(
+            _grant(stk_writer),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="Stock:211",
+                client_order_id="sl-gtd-1",
+                new_quantity=Decimal("25"),
+                quantity_unit="shares",
+            ),
+        )
+        assert sl_amend.status == WriteStatus.SENT
+        sl_patch = json.loads(saxo_router.requests[-1].content.decode("utf-8"))
+        assert sl_patch["OrderType"] == "StopLimit"
+        assert sl_patch["Amount"] == 25
+        assert sl_patch["OrderPrice"] == 245
+        assert sl_patch["StopLimitPrice"] == 246.5
+        assert sl_patch["OrderDuration"]["DurationType"] == "GoodTillDate"
+        assert sl_patch["OrderDuration"]["ExpirationDateTime"] == "2026-12-31T20:00:00Z"
+
+        # TrailingStopIfTraded partial quantity amend preserves TrailingStopDistanceToMarket & Step
+        tr_out = stk_writer.send_single_write(
+            _grant(stk_writer, "trail-1"),
+            "place_order",
+            OrderRequest(
+                symbol="Stock:211",
+                side=OrderSide.SELL,
+                order_type=OrderType.STOP_MARKET,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                stop_price=Decimal("235.00"),
+                client_order_id="trail-1",
+                venue_extensions={
+                    "saxo_order_type": "TrailingStopIfTraded",
+                    "trailing_stop_distance_to_market": Decimal("2.50"),
+                    "trailing_stop_step": Decimal("0.25"),
+                },
+            ),
+        )
+        assert tr_out.status == WriteStatus.SENT
+        tr_amend = stk_writer.send_single_write(
+            _grant(stk_writer),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="Stock:211",
+                client_order_id="trail-1",
+                new_quantity=Decimal("12"),
+                quantity_unit="shares",
+            ),
+        )
+        assert tr_amend.status == WriteStatus.SENT
+        tr_patch = json.loads(saxo_router.requests[-1].content.decode("utf-8"))
+        assert tr_patch["OrderType"] == "TrailingStopIfTraded"
+        assert tr_patch["TrailingStopDistanceToMarket"] == 2.5
+        assert tr_patch["TrailingStopStep"] == 0.25
+
+        # 3. Standalone 2-leg OCO indexes BOTH leg OrderIds and leg ExternalReferences
+        oco_out = stk_writer.send_single_write(
+            _grant(stk_writer, "oco-root-1"),
+            "place_order",
+            OrderRequest(
+                symbol="Stock:211",
+                side=OrderSide.SELL,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("255.00"),
+                client_order_id="oco-root-1",
+                venue_extensions={
+                    "oco_orders": [
+                        {
+                            "order_type": "Limit",
+                            "side": "Sell",
+                            "amount": "10",
+                            "price": "255.00",
+                            "external_reference": "oco-leg-tp",
+                        },
+                        {
+                            "order_type": "StopIfTraded",
+                            "side": "Sell",
+                            "amount": "10",
+                            "price": "230.00",
+                            "external_reference": "oco-leg-sl",
+                        },
+                    ]
+                },
+            ),
+        )
+        assert oco_out.status == WriteStatus.SENT
+        assert oco_out.order is not None
+        rel_ids = oco_out.order.venue_extensions["related_order_ids"]
+        assert len(rel_ids) == 2
+        leg1_id, leg2_id = rel_ids[0], rel_ids[1]
+        assert stk_writer.lookup_venue_order_id("oco-leg-tp", account_id="saxo-sim") == leg1_id
+        assert stk_writer.lookup_venue_order_id("oco-leg-sl", account_id="saxo-sim") == leg2_id
+        leg2_snap = stk_writer.lookup_tracked_order(order_id=leg2_id, account_id="saxo-sim")
+        assert leg2_snap is not None
+        assert leg2_snap.price == Decimal("230.00")
+
+        cancel_leg2 = stk_writer.send_single_write(
+            _grant(stk_writer),
+            "cancel_order",
+            CancelOrderRequest(symbol="Stock:211", client_order_id="oco-leg-sl"),
+        )
+        assert cancel_leg2.status == WriteStatus.SENT
+        assert cancel_leg2.order is not None
+        assert cancel_leg2.order.order_id == leg2_id
+    finally:
+        fx_feed.disconnect()
+        stk_feed.disconnect()
+
