@@ -138,20 +138,25 @@ def test_route_driver_11_plus_methods_and_six_typed_ports_on_stk_and_fx(
         assert acct.equity == Decimal("119790.75")
         assert acct.used_margin == Decimal("7580.25")
 
-        # 7. fetch_positions & fetch_net_positions
+        # 7. fetch_positions & fetch_net_positions (strict STK vs FX route asset-domain isolation)
         pos = stk_driver.fetch_positions("saxo-sim")
-        assert len(pos) == 2
+        assert len(pos) == 1
         assert pos[0].symbol == "Stock:211"
         assert pos[0].position_side == "LONG"
-        assert pos[1].symbol == "FxSpot:21"
-        assert pos[1].position_side == "SHORT"
+        fx_pos = fx_driver.fetch_positions("saxo-sim")
+        assert len(fx_pos) == 1
+        assert fx_pos[0].symbol == "FxSpot:21"
+        assert fx_pos[0].position_side == "SHORT"
         net_pos = stk_driver.fetch_net_positions("saxo-sim")
         assert len(net_pos) == 1
         assert net_pos[0].avg_entry_price == Decimal("238.32")
 
         # 8. fetch_open_orders & 9. get_order
         open_ords = stk_driver.fetch_open_orders("saxo-sim")
-        assert len(open_ords) == 3
+        assert len(open_ords) == 2
+        fx_open_ords = fx_driver.fetch_open_orders("saxo-sim")
+        assert len(fx_open_ords) == 1
+        assert fx_open_ords[0].symbol == "FxSpot:21"
         found_ord = stk_driver.get_order("saxo-sim", "Stock:211", order_id="5008902")
         assert found_ord is not None
         assert found_ord.order_type == OrderType.STOP_LIMIT

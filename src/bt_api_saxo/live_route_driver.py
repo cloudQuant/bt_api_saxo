@@ -352,6 +352,11 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
         while len(cache) > _MAX_SNAPSHOT_CACHE:
             cache.popitem(last=False)
 
+    def _belongs_to_route(self, norm_asset_type: str) -> bool:
+        if self._market_type == "FX":
+            return norm_asset_type in FX_ASSET_TYPES
+        return norm_asset_type not in FX_ASSET_TYPES
+
     def canonical_symbol(self, symbol: str) -> str:
         return self._codec.to_canonical_symbol(symbol)
 
@@ -832,6 +837,8 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
                 if resolved_pair is None:
                     continue
                 norm_at, canon = resolved_pair
+                if not self._belongs_to_route(norm_at):
+                    continue
                 if disp.get("Symbol"):
                     self._feed.register_display_symbol(str(disp["Symbol"]), canon)
 
@@ -899,6 +906,8 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
             if resolved_pair is None:
                 continue
             norm_at, canon = resolved_pair
+            if not self._belongs_to_route(norm_at):
+                continue
             amt = to_decimal(base.get("Amount"), "0")
             if amt == Decimal("0"):
                 continue
@@ -946,6 +955,9 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
             active: list[OrderSnapshot] = []
             for row in raw_data:
                 if not isinstance(row, Mapping):
+                    continue
+                row_pair = _try_resolve_canonical_uic(row.get("AssetType"), row.get("Uic"))
+                if row_pair is not None and not self._belongs_to_route(row_pair[0]):
                     continue
                 oid = str(row.get("OrderId") or "").strip()
                 ext_ref = str(row.get("ExternalReference") or "").strip() or None
@@ -1015,6 +1027,8 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
                 if resolved_pair is None:
                     continue
                 norm_at, canon = resolved_pair
+                if not self._belongs_to_route(norm_at):
+                    continue
                 fid = str(row.get("LogId") or row.get("FillId") or "").strip()
                 oid = str(row.get("OrderId") or "").strip()
                 if not fid or not oid:
@@ -1200,6 +1214,23 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
                         )
                         if snap.symbol == canon:
                             return snap
+
+            reconciled = self._reconcile_order_from_activities(
+                account_id=account_id,
+                canon=canon,
+                resolved_oid=resolved_oid,
+                coid_clean=coid_clean,
+            )
+            if reconciled is not None:
+                return reconciled
+
+            tracked = self._direct_writer.lookup_tracked_order(
+                order_id=resolved_oid,
+                client_order_id=coid_clean,
+                account_id=account_id,
+            )
+            if tracked is not None and tracked.symbol == canon:
+                return tracked
             return None
 
         with self._lock:
@@ -1211,6 +1242,119 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
             cand = self._paper_orders.get(oid or "")
             if cand is not None and cand.account_id == account_id and cand.symbol == canon:
                 return cand
+        return None
+
+    def _reconcile_order_from_activities(
+        self,
+        *,
+        account_id: str,
+        canon: str,
+        resolved_oid: str | None,
+        coid_clean: str | None,
+    ) -> OrderSnapshot | None:
+        """Reconcile terminal filled/cancelled/expired order from `/cs/v1/audit/orderactivities`."""
+        with contextlib.suppress(Exception):
+            act_resp = self._feed.get_order_activities(order_id=resolved_oid, status="")
+            act_raw = act_resp.get_input_data()
+            if not isinstance(act_raw, Mapping) or not is_saxo_payload_success(act_raw):
+                return None
+            act_rows = act_raw.get("Data")
+            if not isinstance(act_rows, list) or not act_rows:
+                return None
+
+            matched_rows: list[Mapping[str, Any]] = []
+            for row in act_rows:
+                if not isinstance(row, Mapping):
+                    continue
+                r_oid = str(row.get("OrderId") or "").strip()
+                r_ref = str(row.get("ExternalReference") or "").strip()
+                if (resolved_oid and r_oid == resolved_oid) or (coid_clean and r_ref == coid_clean):
+                    matched_rows.append(row)
+            if not matched_rows:
+                return None
+
+            target_oid = str(matched_rows[-1].get("OrderId") or resolved_oid or "").strip()
+            if target_oid:
+                matched_rows = [
+                    r
+                    for r in act_rows
+                    if isinstance(r, Mapping) and str(r.get("OrderId") or "").strip() == target_oid
+                ] or matched_rows
+
+            matched_rows.sort(
+                key=lambda r: (
+                    parse_saxo_timestamp_utc(r.get("ActivityTime")),
+                    str(r.get("LogId") or ""),
+                )
+            )
+            latest = matched_rows[-1]
+            sum_fills = Decimal("0")
+            notional_fills = Decimal("0")
+            max_cum_filled = Decimal("0")
+            for r in matched_rows:
+                cum_dec = to_decimal(r.get("FilledAmount"), "0")
+                if cum_dec > max_cum_filled:
+                    max_cum_filled = cum_dec
+                st = str(r.get("Status") or "").strip()
+                if st in {"Fill", "FinalFill"}:
+                    f_qty = to_decimal(
+                        r.get("FillAmount")
+                        if r.get("FillAmount") is not None
+                        else r.get("Amount"),
+                        "0",
+                    )
+                    f_px = to_decimal(
+                        r.get("ExecutionPrice")
+                        if r.get("ExecutionPrice") is not None
+                        else r.get("AveragePrice"),
+                        "0",
+                    )
+                    if f_qty > Decimal("0"):
+                        sum_fills += f_qty
+                        if f_px > Decimal("0"):
+                            notional_fills += f_qty * f_px
+
+            filled_qty = max(max_cum_filled, sum_fills)
+            avg_px: Decimal | None = None
+            if latest.get("AveragePrice") not in (None, ""):
+                ap = to_decimal(latest.get("AveragePrice"), "0")
+                if ap > Decimal("0"):
+                    avg_px = ap
+            if avg_px is None and sum_fills > Decimal("0") and notional_fills > Decimal("0"):
+                avg_px = notional_fills / sum_fills
+
+            orig_qty = to_decimal(latest.get("Amount"), "0")
+            if orig_qty < filled_qty:
+                orig_qty = filled_qty
+            latest_st = str(latest.get("Status") or "").strip().upper()
+            force_st: OrderLifecycleStatus | None = None
+            if latest_st == "FILL":
+                force_st = (
+                    OrderLifecycleStatus.FILLED
+                    if (orig_qty > Decimal("0") and filled_qty >= orig_qty)
+                    else OrderLifecycleStatus.PARTIALLY_FILLED
+                )
+
+            ext_ref = str(latest.get("ExternalReference") or "").strip() or None
+            coid = coid_clean or self._direct_writer.lookup_client_order_id(
+                target_oid, external_reference=ext_ref
+            )
+            strat = self._direct_writer.lookup_strategy_id(target_oid)
+            snap = project_saxo_order_snapshot(
+                latest,
+                route=self.descriptor.route_key,
+                account_id=account_id,
+                codec=self._codec,
+                symbol_fallback=canon,
+                fallback_order_id=target_oid,
+                client_order_id=coid,
+                strategy_id=strat,
+                fallback_qty=orig_qty,
+                fallback_filled_qty=filled_qty,
+                fallback_avg_fill_price=avg_px,
+                force_status=force_st,
+            )
+            return snap if snap.symbol == canon else None
         return None
 
     def export_hot_state(self) -> dict[str, Any]:

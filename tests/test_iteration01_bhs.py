@@ -168,3 +168,65 @@ def test_bhs03_initial_margin_fallback_month_vs_minute_horizon_and_finite_number
     for bad_dec in (Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")):
         with pytest.raises(ContractError, match="finite Decimal"):
             format_saxo_number(bad_dec)
+
+
+def test_bhs04_route_asset_domain_isolation_and_terminal_order_audit_reconciliation(
+    saxo_router: SaxoMockRouter,
+) -> None:
+    """BHS-04: STK vs FX drivers never double-count positions/orders; get_order reconciles fills."""
+    from decimal import Decimal
+
+    from bt_api_base.contracts.models import OrderLifecycleStatus
+
+    from bt_api_saxo.feeds import SaxoRequestDataFx, SaxoRequestDataStock
+    from bt_api_saxo.live_route_driver import SaxoLiveRouteDriver
+    from bt_api_saxo.manifest import build_manifest
+
+    manifest = build_manifest()
+    stk_feed = SaxoRequestDataStock(
+        environment="simulation",
+        access_token="sim_tok_01",
+        account_key="Ak8mN3pQrStUvWxYz12345==",
+        client_key="Cf4xZ9kLmNpQ2rStUvWxYz==",
+        transport=saxo_router.sync_transport,
+    )
+    fx_feed = SaxoRequestDataFx(
+        environment="simulation",
+        access_token="sim_tok_01",
+        account_key="Ak8mN3pQrStUvWxYz12345==",
+        client_key="Cf4xZ9kLmNpQ2rStUvWxYz==",
+        transport=saxo_router.sync_transport,
+    )
+    with (
+        SaxoLiveRouteDriver(
+            manifest=manifest,
+            descriptor=manifest.routes["SAXO___STK"],
+            feed=stk_feed,
+        ) as stk_drv,
+        SaxoLiveRouteDriver(
+            manifest=manifest,
+            descriptor=manifest.routes["SAXO___FX"],
+            feed=fx_feed,
+        ) as fx_drv,
+    ):
+        assert [p.symbol for p in stk_drv.fetch_positions("saxo-sim")] == ["Stock:211"]
+        assert [p.symbol for p in fx_drv.fetch_positions("saxo-sim")] == ["FxSpot:21"]
+        assert all(o.symbol == "Stock:211" for o in stk_drv.fetch_open_orders("saxo-sim"))
+        assert [o.symbol for o in fx_drv.fetch_open_orders("saxo-sim")] == ["FxSpot:21"]
+        assert [f.symbol for f in stk_drv.fetch_fills("saxo-sim")[0]] == ["Stock:211", "Stock:211"]
+        assert fx_drv.fetch_fills("saxo-sim")[0] == ()
+
+        # Order 5008100 ('coid-fill-001') already filled (60 + 40 = 100 @ 238.32) and left /orders!
+        filled_by_oid = stk_drv.get_order("saxo-sim", "Stock:211", order_id="5008100")
+        assert filled_by_oid is not None
+        assert filled_by_oid.status == OrderLifecycleStatus.FILLED
+        assert filled_by_oid.filled_quantity == Decimal("100")
+        assert filled_by_oid.avg_fill_price == Decimal("238.32")
+        assert filled_by_oid.client_order_id == "coid-fill-001"
+
+        filled_by_coid = stk_drv.get_order(
+            "saxo-sim", "Stock:211", client_order_id="coid-fill-001"
+        )
+        assert filled_by_coid is not None
+        assert filled_by_coid.order_id == "5008100"
+        assert filled_by_coid.status == OrderLifecycleStatus.FILLED
