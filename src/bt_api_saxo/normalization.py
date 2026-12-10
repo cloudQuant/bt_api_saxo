@@ -11,7 +11,7 @@ Grounded in official Saxo Bank OpenAPI specifications:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -33,6 +33,7 @@ from bt_api_base.contracts.plugins import VenueNormalizationSpec
 from bt_api_saxo.symbol_codec import (
     default_quantity_unit_for_asset_type,
     is_asset_type_allowed_for_route,
+    normalize_saxo_asset_type,
     parse_saxo_symbol,
 )
 
@@ -454,6 +455,46 @@ def build_saxo_order_duration(
     return result
 
 
+def _validate_leg_spec_bounds(
+    *,
+    leg_spec: InstrumentSpec | None,
+    amount_dec: Decimal,
+    order_price: Decimal | None,
+    stop_limit_price: Decimal | None = None,
+) -> None:
+    if leg_spec is None:
+        return
+    if amount_dec < leg_spec.min_qty:
+        raise ContractError(
+            f"[SAXO] Related/OCO leg quantity {amount_dec} is below instrument "
+            f"min_qty {leg_spec.min_qty}"
+        )
+    if leg_spec.lot_size > Decimal("0") and (amount_dec % leg_spec.lot_size) != Decimal("0"):
+        raise ContractError(
+            f"[SAXO] Related/OCO leg quantity {amount_dec} is not aligned to "
+            f"lot_size {leg_spec.lot_size}"
+        )
+    if leg_spec.max_qty is not None and amount_dec > leg_spec.max_qty:
+        raise ContractError(
+            f"[SAXO] Related/OCO leg quantity {amount_dec} exceeds instrument "
+            f"max_qty {leg_spec.max_qty}"
+        )
+    if leg_spec.tick_size > Decimal("0"):
+        if order_price is not None and (order_price % leg_spec.tick_size) != Decimal("0"):
+            raise ContractError(
+                f"[SAXO] Related/OCO leg OrderPrice {order_price} is not aligned to "
+                f"tick_size {leg_spec.tick_size}"
+            )
+        if (
+            stop_limit_price is not None
+            and (stop_limit_price % leg_spec.tick_size) != Decimal("0")
+        ):
+            raise ContractError(
+                f"[SAXO] Related/OCO leg StopLimitPrice {stop_limit_price} is not aligned to "
+                f"tick_size {leg_spec.tick_size}"
+            )
+
+
 def _build_leg_dict(
     leg: Mapping[str, Any],
     *,
@@ -461,6 +502,8 @@ def _build_leg_dict(
     default_uic: int,
     default_asset_type: str,
     default_manual_order: bool,
+    spec: InstrumentSpec | None = None,
+    spec_resolver: Callable[[str], InstrumentSpec | None] | None = None,
 ) -> dict[str, Any]:
     """Build one Saxo `PlaceRelatedOrOcoOrder` child order dictionary."""
     raw_otype = str(leg.get("order_type") or leg.get("OrderType") or "").strip()
@@ -482,8 +525,26 @@ def _build_leg_dict(
     if amount_dec <= Decimal("0"):
         raise ContractError("[SAXO] Related/OCO order leg Amount must be > 0")
 
-    uic = int(leg.get("uic", leg.get("Uic", default_uic)))
-    asset_type = str(leg.get("asset_type") or leg.get("AssetType") or default_asset_type)
+    raw_uic = leg.get("uic", leg.get("Uic", default_uic))
+    if isinstance(raw_uic, bool):
+        raise ContractError("[SAXO] Related/OCO order leg Uic must be a positive integer")
+    uic = int(raw_uic)
+    if uic <= 0:
+        raise ContractError("[SAXO] Related/OCO order leg Uic must be > 0")
+    asset_type = normalize_saxo_asset_type(
+        str(leg.get("asset_type") or leg.get("AssetType") or default_asset_type)
+    )
+    leg_spec: InstrumentSpec | None = None
+    if spec_resolver is not None:
+        leg_spec = spec_resolver(f"{asset_type}:{uic}")
+    if (
+        leg_spec is None
+        and spec is not None
+        and uic == default_uic
+        and asset_type == default_asset_type
+    ):
+        leg_spec = spec
+
     dur_raw = str(
         leg.get("duration_type")
         or (
@@ -512,6 +573,7 @@ def _build_leg_dict(
     if acct_key:
         out["AccountKey"] = acct_key
 
+    px_dec: Decimal | None = None
     raw_px = leg.get("order_price", leg.get("OrderPrice", leg.get("price")))
     if raw_px is not None:
         px_dec = to_decimal(raw_px, None)
@@ -523,6 +585,7 @@ def _build_leg_dict(
             f"[SAXO] Related/OCO leg with OrderType={saxo_otype} requires OrderPrice"
         )
 
+    sl_dec: Decimal | None = None
     if saxo_otype == "StopLimit":
         raw_sl = leg.get("stop_limit_price", leg.get("StopLimitPrice"))
         if raw_sl is None:
@@ -531,6 +594,13 @@ def _build_leg_dict(
         if sl_dec <= Decimal("0"):
             raise ContractError("[SAXO] StopLimitPrice must be > 0")
         out["StopLimitPrice"] = format_saxo_number(sl_dec)
+
+    _validate_leg_spec_bounds(
+        leg_spec=leg_spec,
+        amount_dec=amount_dec,
+        order_price=px_dec,
+        stop_limit_price=sl_dec,
+    )
 
     if saxo_otype.startswith("TrailingStop"):
         raw_dist = leg.get(
@@ -568,6 +638,8 @@ def build_saxo_place_order_body(
     amount: Decimal,
     account_key: str | None = None,
     external_reference: str = "",
+    spec: InstrumentSpec | None = None,
+    spec_resolver: Callable[[str], InstrumentSpec | None] | None = None,
 ) -> dict[str, Any]:
     """Construct an official Saxo `POST /trade/v2/orders` JSON payload.
 
@@ -602,6 +674,8 @@ def build_saxo_place_order_body(
                 default_uic=uic,
                 default_asset_type=asset_type,
                 default_manual_order=manual_order,
+                spec=spec,
+                spec_resolver=spec_resolver,
             )
             for leg in oco_raw
             if isinstance(leg, Mapping)
@@ -657,6 +731,18 @@ def build_saxo_place_order_body(
                 "[SAXO] StopLimit order requires stop_price (OrderPrice trigger) and "
                 "price (StopLimitPrice)"
             )
+        if (
+            spec is not None
+            and spec.tick_size > Decimal("0")
+            and (
+                (trig_px % spec.tick_size) != Decimal("0")
+                or (lim_px % spec.tick_size) != Decimal("0")
+            )
+        ):
+            raise ContractError(
+                f"[SAXO] StopLimit prices ({trig_px}, {lim_px}) must align to "
+                f"tick_size {spec.tick_size}"
+            )
         body["OrderPrice"] = format_saxo_number(trig_px)
         body["StopLimitPrice"] = format_saxo_number(lim_px)
     elif saxo_otype.startswith("TrailingStop"):
@@ -711,6 +797,8 @@ def build_saxo_place_order_body(
                 default_uic=uic,
                 default_asset_type=asset_type,
                 default_manual_order=manual_order,
+                spec=spec,
+                spec_resolver=spec_resolver,
             )
             for leg in related_raw
             if isinstance(leg, Mapping)

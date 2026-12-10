@@ -102,6 +102,14 @@ _ACTIVE_STATUSES: frozenset[OrderLifecycleStatus] = frozenset(
         OrderLifecycleStatus.PARTIALLY_FILLED,
     }
 )
+_TERMINAL_STATUSES: frozenset[OrderLifecycleStatus] = frozenset(
+    {
+        OrderLifecycleStatus.FILLED,
+        OrderLifecycleStatus.CANCELED,
+        OrderLifecycleStatus.REJECTED,
+        OrderLifecycleStatus.EXPIRED,
+    }
+)
 _ALLOWED_RAW_WRITES: frozenset[str] = frozenset(
     {
         "place_order",
@@ -376,6 +384,7 @@ class SaxoDirectWriteProvider:
         self._order_id_by_coid: OrderedDict[str, str] = OrderedDict()
         self._order_id_by_acct_coid: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._coid_by_order_id: OrderedDict[str, str] = OrderedDict()
+        self._aliases_by_order_id: dict[str, set[tuple[str, str]]] = {}
         self._strategy_by_order_id: OrderedDict[str, str | None] = OrderedDict()
         self._last_order_by_id: OrderedDict[str, OrderSnapshot] = OrderedDict()
 
@@ -504,6 +513,11 @@ class SaxoDirectWriteProvider:
                     ev_acct = (evicted_snap.account_id, evicted_coid)
                     if self._order_id_by_acct_coid.get(ev_acct) == evicted_oid:
                         self._order_id_by_acct_coid.pop(ev_acct, None)
+                for al_acct, al_coid in self._aliases_by_order_id.pop(evicted_oid, set()):
+                    if self._order_id_by_coid.get(al_coid) == evicted_oid:
+                        self._order_id_by_coid.pop(al_coid, None)
+                    if self._order_id_by_acct_coid.get((al_acct, al_coid)) == evicted_oid:
+                        self._order_id_by_acct_coid.pop((al_acct, al_coid), None)
 
     def _record_coid_alias(
         self,
@@ -521,6 +535,7 @@ class SaxoDirectWriteProvider:
             acct_key = (account_id, clean_alias)
             self._order_id_by_acct_coid[acct_key] = oid_str
             self._order_id_by_acct_coid.move_to_end(acct_key)
+            self._aliases_by_order_id.setdefault(oid_str, set()).add(acct_key)
 
     @staticmethod
     def _extract_body_order_extensions(
@@ -775,6 +790,21 @@ class SaxoDirectWriteProvider:
             )
             return self._reject(grant, native_id, code, exc)
 
+        for cand_coid in (coid, ext_ref):
+            if cand_coid:
+                dup_ord = self.lookup_tracked_order(
+                    client_order_id=cand_coid,
+                    account_id=native_id.account_id,
+                )
+                if dup_ord is not None and dup_ord.status in _ACTIVE_STATUSES:
+                    return self._reject(
+                        grant,
+                        native_id,
+                        "DuplicateClientOrderId",
+                        f"Active order {dup_ord.order_id!r} already uses "
+                        f"client_order_id={cand_coid!r}",
+                    )
+
         px_err = self._validate_price_against_spec(request.price, request.stop_price, spec)
         if px_err is not None:
             return self._reject(grant, native_id, px_err[0], px_err[1])
@@ -791,6 +821,8 @@ class SaxoDirectWriteProvider:
                 amount=amount_dec,
                 account_key=eff_ak or None,
                 external_reference=ext_ref,
+                spec=spec,
+                spec_resolver=self._spec_resolver,
             )
             if isinstance(order_body.get("Orders"), list):
                 for leg_item in order_body["Orders"]:
@@ -805,7 +837,16 @@ class SaxoDirectWriteProvider:
                                 f"on route {self.route!r}",
                             )
         except (CapabilityNotSupportedError, ContractError) as exc:
-            return self._reject(grant, native_id, "InvalidRequest", exc)
+            err_txt = str(exc)
+            if "tick_size" in err_txt:
+                err_code = "PriceNotInTickSizeIncrements"
+            elif "max_qty" in err_txt:
+                err_code = "AmountExceedsMaximumOrderSize"
+            elif "min_qty" in err_txt or "lot_size" in err_txt:
+                err_code = "AmountBelowMinimumLotSize"
+            else:
+                err_code = "InvalidRequest"
+            return self._reject(grant, native_id, err_code, exc)
 
         with self._feed.track_wire_entry() as wire_state:
             try:
@@ -1037,6 +1078,18 @@ class SaxoDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
+        if prior is not None and prior.status in _TERMINAL_STATUSES:
+            term_code = (
+                "OrderAlreadyFilled"
+                if prior.status == OrderLifecycleStatus.FILLED
+                else "OrderAlreadyCancelled"
+            )
+            return self._reject(
+                grant,
+                native_id,
+                term_code,
+                f"Order {target_oid!r} is already in terminal status {prior.status.value!r}",
+            )
         prior_ext: Mapping[str, Any] = prior.venue_extensions if prior is not None else {}
         spec = self._spec_resolver(canon_sym) if self._spec_resolver is not None else None
         ext = request.venue_extensions
@@ -1194,6 +1247,22 @@ class SaxoDirectWriteProvider:
         except ContractError as exc:
             return self._reject(grant, native_id, "InvalidRequest", exc)
 
+        norm_otype_upper = saxo_otype.replace("_", "").replace("-", "").upper()
+        if norm_otype_upper != "MARKET" and eff_wire_price is None:
+            return self._reject(
+                grant,
+                native_id,
+                "InvalidOrderPrice",
+                f"Amending untracked {saxo_otype} order requires explicit new_price",
+            )
+        if is_stop_limit and eff_stop_limit_px is None:
+            return self._reject(
+                grant,
+                native_id,
+                "InvalidOrderPrice",
+                "Amending untracked StopLimit order requires stop_limit_price",
+            )
+
         px_err = self._validate_price_against_spec(eff_wire_price, eff_stop_limit_px, spec)
         if px_err is not None:
             return self._reject(grant, native_id, px_err[0], px_err[1])
@@ -1332,6 +1401,18 @@ class SaxoDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
+        if prior is not None and prior.status in _TERMINAL_STATUSES:
+            term_code = (
+                "OrderAlreadyFilled"
+                if prior.status == OrderLifecycleStatus.FILLED
+                else "OrderAlreadyCancelled"
+            )
+            return self._reject(
+                grant,
+                native_id,
+                term_code,
+                f"Order {target_oid!r} is already in terminal status {prior.status.value!r}",
+            )
         cancel_canon: str | None = None
         if request.symbol and request.symbol.strip():
             try:

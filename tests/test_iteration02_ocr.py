@@ -358,3 +358,251 @@ def test_ocr02_route_asset_domain_isolation_across_driver_writer_and_ws(
         assert isinstance(ev1, PositionSnapshot) and ev1.symbol == "Stock:211"
     finally:
         ws.stop()
+
+
+def test_ocr03_direct_write_provider_idempotency_terminal_untracked_oco_and_lru(
+    saxo_router: SaxoMockRouter,
+) -> None:
+    """OCR-03: Guard duplicate active coid, terminal orders, untracked amend, OCO spec, LRU."""
+    from bt_api_base.contracts.models import OrderLifecycleStatus
+
+    specs = build_default_saxo_specs("FX")
+    fx_feed = SaxoRequestDataFx(
+        environment="simulation",
+        access_token="sim_bearer_001",
+        account_key="Ak8mN3pQrStUvWxYz12345==",
+        transport=saxo_router.sync_transport,
+    )
+    writer = SaxoDirectWriteProvider(
+        fx_feed,
+        route="SAXO___FX",
+        max_tracked_orders=16,
+        spec_resolver=specs.get,
+    )
+    try:
+        # 1. Place active order and reject duplicate active client_order_id pre-wire
+        place_req = OrderRequest(
+            symbol="FxSpot:21",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            quantity=Decimal("10000"),
+            quantity_unit="base",
+            price=Decimal("1.05000"),
+            client_order_id="coid-fx-dup-1",
+        )
+        out1 = writer.send_single_write(
+            _grant_for(writer, client_order_id="coid-fx-dup-1"),
+            "place_order",
+            place_req,
+        )
+        assert out1.status == WriteStatus.SENT
+        assert out1.order is not None
+        oid1 = out1.order.order_id
+
+        before_wire = len(saxo_router.requests)
+        out_dup = writer.send_single_write(
+            _grant_for(writer, client_order_id="coid-fx-dup-1"),
+            "place_order",
+            place_req,
+        )
+        assert out_dup.status == WriteStatus.DEFINITE_REJECT
+        assert out_dup.error_code == "DuplicateClientOrderId"
+        assert len(saxo_router.requests) == before_wire
+
+        # 2. Cancel order, then verify terminal amend & terminal cancel are rejected pre-wire
+        out_cancel = writer.send_single_write(
+            _grant_for(writer),
+            "cancel_order",
+            CancelOrderRequest(symbol="FxSpot:21", order_id=oid1),
+        )
+        assert out_cancel.status == WriteStatus.SENT
+        assert out_cancel.order is not None
+        assert out_cancel.order.status == OrderLifecycleStatus.CANCELED
+
+        before_term = len(saxo_router.requests)
+        out_amend_canceled = writer.send_single_write(
+            _grant_for(writer),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="FxSpot:21",
+                order_id=oid1,
+                new_price=Decimal("1.05100"),
+            ),
+        )
+        assert out_amend_canceled.status == WriteStatus.DEFINITE_REJECT
+        assert out_amend_canceled.error_code == "OrderAlreadyCancelled"
+
+        out_cancel_again = writer.send_single_write(
+            _grant_for(writer),
+            "cancel_order",
+            CancelOrderRequest(symbol="FxSpot:21", order_id=oid1),
+        )
+        assert out_cancel_again.status == WriteStatus.DEFINITE_REJECT
+        assert out_cancel_again.error_code == "OrderAlreadyCancelled"
+        assert len(saxo_router.requests) == before_term
+
+        # Re-using client_order_id after terminal CANCELED is allowed
+        out_reuse = writer.send_single_write(
+            _grant_for(writer, client_order_id="coid-fx-dup-1"),
+            "place_order",
+            place_req,
+        )
+        assert out_reuse.status == WriteStatus.SENT
+
+        # 3. Untracked Limit & StopLimit amend without required price rejected pre-wire
+        before_untracked = len(saxo_router.requests)
+        out_untracked_lim = writer.send_single_write(
+            _grant_for(writer),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="FxSpot:21",
+                order_id="999111222",
+                new_quantity=Decimal("20000"),
+                quantity_unit="base",
+            ),
+        )
+        assert out_untracked_lim.status == WriteStatus.DEFINITE_REJECT
+        assert out_untracked_lim.error_code == "InvalidOrderPrice"
+
+        out_untracked_sl = writer.send_single_write(
+            _grant_for(writer),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="FxSpot:21",
+                order_id="999111223",
+                new_price=Decimal("1.05200"),
+                venue_extensions={"saxo_order_type": "StopLimit"},
+            ),
+        )
+        assert out_untracked_sl.status == WriteStatus.DEFINITE_REJECT
+        assert out_untracked_sl.error_code == "InvalidOrderPrice"
+        assert len(saxo_router.requests) == before_untracked
+
+        # 4. OCO & bracket slave leg InstrumentSpec validation (lot_size=1000, tick_size=0.00001)
+        before_oco = len(saxo_router.requests)
+        out_bad_oco_lot = writer.send_single_write(
+            _grant_for(writer),
+            "place_order",
+            OrderRequest(
+                symbol="FxSpot:21",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("1000"),
+                quantity_unit="base",
+                price=Decimal("1.05000"),
+                venue_extensions={
+                    "oco_orders": [
+                        {
+                            "side": "Buy",
+                            "order_type": "Limit",
+                            "amount": "500",
+                            "price": "1.05000",
+                        },
+                        {
+                            "side": "Sell",
+                            "order_type": "Limit",
+                            "amount": "1000",
+                            "price": "1.06000",
+                        },
+                    ]
+                },
+            ),
+        )
+        assert out_bad_oco_lot.status == WriteStatus.DEFINITE_REJECT
+        assert out_bad_oco_lot.error_code == "AmountBelowMinimumLotSize"
+
+        out_bad_slave_tick = writer.send_single_write(
+            _grant_for(writer),
+            "place_order",
+            OrderRequest(
+                symbol="FxSpot:21",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("1000"),
+                quantity_unit="base",
+                price=Decimal("1.05000"),
+                venue_extensions={
+                    "related_orders": [
+                        {
+                            "side": "Sell",
+                            "order_type": "Limit",
+                            "amount": "1000",
+                            "price": "1.060004",
+                        }
+                    ]
+                },
+            ),
+        )
+        assert out_bad_slave_tick.status == WriteStatus.DEFINITE_REJECT
+        assert out_bad_slave_tick.error_code == "PriceNotInTickSizeIncrements"
+        assert len(saxo_router.requests) == before_oco
+
+        # 5. OCO leg0 ExternalReference alias is purged upon LRU eviction
+        out_oco_ok = writer.send_single_write(
+            _grant_for(writer, client_order_id="oco-root-coid"),
+            "place_order",
+            OrderRequest(
+                symbol="FxSpot:21",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("1000"),
+                quantity_unit="base",
+                price=Decimal("1.05000"),
+                client_order_id="oco-root-coid",
+                venue_extensions={
+                    "oco_orders": [
+                        {
+                            "side": "Buy",
+                            "order_type": "Limit",
+                            "amount": "1000",
+                            "price": "1.05000",
+                            "external_reference": "oco-leg0-alias",
+                        },
+                        {
+                            "side": "Sell",
+                            "order_type": "Limit",
+                            "amount": "1000",
+                            "price": "1.06000",
+                            "external_reference": "oco-leg1-ref",
+                        },
+                    ]
+                },
+            ),
+        )
+        assert out_oco_ok.status == WriteStatus.SENT
+        assert out_oco_ok.order is not None
+        oco_oid0 = out_oco_ok.order.order_id
+        assert writer.lookup_venue_order_id("oco-leg0-alias", account_id="saxo-sim") == oco_oid0
+
+        # Mark oco_oid0 terminal and push 20 more terminal orders to trigger LRU eviction
+        writer.send_single_write(
+            _grant_for(writer),
+            "cancel_order",
+            CancelOrderRequest(symbol="FxSpot:21", order_id=oco_oid0),
+        )
+        for idx in range(20):
+            o_tmp = writer.send_single_write(
+                _grant_for(writer, client_order_id=f"lru-tmp-{idx}"),
+                "place_order",
+                OrderRequest(
+                    symbol="FxSpot:21",
+                    side=OrderSide.BUY,
+                    order_type=OrderType.LIMIT,
+                    quantity=Decimal("1000"),
+                    quantity_unit="base",
+                    price=Decimal("1.05000"),
+                    client_order_id=f"lru-tmp-{idx}",
+                ),
+            )
+            assert o_tmp.order is not None
+            writer.send_single_write(
+                _grant_for(writer),
+                "cancel_order",
+                CancelOrderRequest(symbol="FxSpot:21", order_id=o_tmp.order.order_id),
+            )
+
+        assert writer.lookup_venue_order_id("oco-leg0-alias", account_id="saxo-sim") is None
+        assert writer.lookup_venue_order_id("oco-leg0-alias") is None
+    finally:
+        fx_feed.disconnect()
+
