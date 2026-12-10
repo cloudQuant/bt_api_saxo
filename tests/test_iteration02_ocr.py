@@ -776,3 +776,101 @@ def test_ocr04_local_paper_amend_spread_crossing_stop_limit_two_stage_dup_coid_a
         assert filled_sl.avg_fill_price == Decimal("245.20")
 
 
+def test_ocr05_borrowed_feed_lifecycle_bounded_bars_cache_and_natural_fill_cursor(
+    saxo_router: SaxoMockRouter,
+) -> None:
+    """OCR-05: Preserve borrowed feed on close, bound _bars LRU, and sort LogId naturally."""
+    from types import SimpleNamespace
+
+    m = build_manifest()
+    stk_desc = m.routes["SAXO___STK"]
+
+    # 1. Borrowed feed remains connected after driver.close(), while owned feed disconnects
+    shared_feed = SaxoRequestDataStock(
+        environment="simulation",
+        access_token="sim_bearer_001",
+        transport=saxo_router.sync_transport,
+    )
+    try:
+        drv_borrowed = SaxoLiveRouteDriver(
+            manifest=m,
+            descriptor=stk_desc,
+            feed=shared_feed,
+        )
+        drv_borrowed.close()
+        assert shared_feed.is_connected() is True
+    finally:
+        shared_feed.disconnect()
+
+    drv_owned = SaxoLiveRouteDriver(
+        manifest=m,
+        descriptor=stk_desc,
+        route_config=SimpleNamespace(environment="simulation", options={}),
+    )
+    owned_feed = drv_owned.raw_target()
+    assert isinstance(owned_feed, SaxoRequestDataStock)
+    drv_owned.close()
+    assert owned_feed.is_connected() is False
+
+    # 2. Bounded _bars LRU cache (capped at 512 entries)
+    with SaxoLiveRouteDriver(manifest=m, descriptor=stk_desc) as drv_bars:
+        for idx in range(1, 560):
+            drv_bars.seed_bars(f"Stock:{idx}", "1h", ())
+        assert len(drv_bars._bars) == 512
+        assert ("Stock:1", "1h") not in drv_bars._bars
+        assert ("Stock:559", "1h") in drv_bars._bars
+
+    # 3. Same-millisecond LogId natural numeric ordering ('999999' < '1000000')
+    saxo_router.order_activities = {
+        "Data": [
+            {
+                "LogId": "1000000",
+                "OrderId": "5008901",
+                "Uic": 211,
+                "AssetType": "Stock",
+                "BuySell": "Buy",
+                "Status": "FinalFill",
+                "FillAmount": 10,
+                "ExecutionPrice": 241.50,
+                "ActivityTime": "2026-12-10T10:00:00.123Z",
+            },
+            {
+                "LogId": "999999",
+                "OrderId": "5008901",
+                "Uic": 211,
+                "AssetType": "Stock",
+                "BuySell": "Buy",
+                "Status": "Fill",
+                "FillAmount": 5,
+                "ExecutionPrice": 241.00,
+                "ActivityTime": "2026-12-10T10:00:00.123Z",
+            },
+        ]
+    }
+    remote_feed = SaxoRequestDataStock(
+        environment="simulation",
+        access_token="sim_bearer_001",
+        transport=saxo_router.sync_transport,
+    )
+    try:
+        with SaxoLiveRouteDriver(
+            manifest=m,
+            descriptor=stk_desc,
+            feed=remote_feed,
+        ) as drv_remote:
+            all_fills, next_cur = drv_remote.fetch_fills("saxo-sim")
+            assert [f.fill_id for f in all_fills] == ["999999", "1000000"]
+            assert next_cur is not None and next_cur.endswith(":1000000")
+
+            ms_prefix = next_cur.split(":", 1)[0]
+            after_999999, cur2 = drv_remote.fetch_fills(
+                "saxo-sim",
+                cursor=f"{ms_prefix}:999999",
+            )
+            assert [f.fill_id for f in after_999999] == ["1000000"]
+            assert cur2 == f"{ms_prefix}:1000000"
+    finally:
+        remote_feed.disconnect()
+
+
+

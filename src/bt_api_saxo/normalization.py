@@ -11,6 +11,7 @@ Grounded in official Saxo Bank OpenAPI specifications:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -146,6 +147,7 @@ __all__ = [
     "derive_saxo_external_reference",
     "format_saxo_number",
     "is_fill_after_cursor",
+    "natural_fill_id_key",
     "parse_saxo_fills_cursor",
     "parse_saxo_timestamp_utc",
     "resolve_order_amount",
@@ -306,6 +308,14 @@ def parse_saxo_fills_cursor(cursor: str | None) -> tuple[int, str]:
     return (int(lhs), rhs)
 
 
+def natural_fill_id_key(fill_id: str) -> tuple[tuple[int, int | str], ...]:
+    """Return natural numeric/alphanumeric comparison key so `'1000000' > '999999'`."""
+    return tuple(
+        (0, int(tok)) if tok.isdigit() else (1, tok)
+        for tok in re.findall(r"\d+|\D+", str(fill_id))
+    )
+
+
 def is_fill_after_cursor(
     *,
     exec_ms: int,
@@ -315,7 +325,11 @@ def is_fill_after_cursor(
 ) -> bool:
     if exec_ms > cursor_ms:
         return True
-    return bool(exec_ms == cursor_ms and fill_id > cursor_fid)
+    if exec_ms < cursor_ms:
+        return False
+    if not cursor_fid:
+        return bool(fill_id)
+    return natural_fill_id_key(fill_id) > natural_fill_id_key(cursor_fid)
 
 
 def build_saxo_normalization_spec(route: str = "SAXO___STK") -> VenueNormalizationSpec:

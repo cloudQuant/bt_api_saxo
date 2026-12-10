@@ -86,6 +86,7 @@ from bt_api_saxo.feeds.stock import SaxoRequestDataStock
 from bt_api_saxo.instrument_rules import project_saxo_instrument_rules
 from bt_api_saxo.normalization import (
     is_fill_after_cursor,
+    natural_fill_id_key,
     parse_saxo_fills_cursor,
     parse_saxo_timestamp_utc,
     resolve_saxo_chart_horizon,
@@ -199,6 +200,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
             else:
                 self._active_backend = "local_paper"
 
+        self._owns_feed: bool = feed is None
         if feed is not None:
             self._feed = feed
         else:
@@ -236,7 +238,8 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
             and not uses_mock
             and not allow_prod_write
         ):
-            self._feed.disconnect()
+            if self._owns_feed:
+                self._feed.disconnect()
             raise ContractError(
                 "[SAXO] Live production writes require options['allow_production_write']='true'"
             )
@@ -258,7 +261,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
         )
         self._tickers: OrderedDict[str, TickerSnapshot] = OrderedDict()
         self._books: OrderedDict[str, OrderBookSnapshot] = OrderedDict()
-        self._bars: dict[tuple[str, str], tuple[BarSnapshot, ...]] = {}
+        self._bars: OrderedDict[tuple[str, str], tuple[BarSnapshot, ...]] = OrderedDict()
         self._subscribed: set[str] = set()
 
         # Isolated local paper state (`simulated=True` only)
@@ -344,8 +347,8 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
 
     @staticmethod
     def _cache_put_locked(
-        cache: OrderedDict[str, _T],
-        key: str,
+        cache: OrderedDict[Any, _T],
+        key: Any,
         value: _T,
     ) -> None:
         cache[key] = value
@@ -458,7 +461,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
         canon = self._resolve_route_symbol(symbol)
         resolve_saxo_chart_horizon(timeframe)
         with self._lock:
-            self._bars[(canon, str(timeframe).strip())] = tuple(bars)
+            self._cache_put_locked(self._bars, (canon, str(timeframe).strip()), tuple(bars))
 
     def load_instrument_specs(self, payload: Any) -> int:
         """Ingest `/ref/v1/instruments/details` payload into spec & display-symbol caches."""
@@ -738,7 +741,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
             )
             sliced = bars[-min(limit, 1200) :]
             with self._lock:
-                self._bars[(canon, str(timeframe).strip())] = sliced
+                self._cache_put_locked(self._bars, (canon, str(timeframe).strip()), sliced)
             return sliced
 
         with self._lock:
@@ -1108,7 +1111,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
                 )
                 matching.append((exec_ms, snap))
 
-            matching.sort(key=lambda it: (it[0], it[1].fill_id))
+            matching.sort(key=lambda it: (it[0], natural_fill_id_key(it[1].fill_id)))
             fills_out = tuple(it[1] for it in matching)
             next_cur = f"{matching[-1][0]}:{matching[-1][1].fill_id}" if matching else cursor
             return fills_out, next_cur
@@ -1123,7 +1126,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
                     exec_ms=ms, fill_id=f.fill_id, cursor_ms=cur_ms, cursor_fid=cur_fid
                 ):
                     paper_matching.append((ms, f))
-        paper_matching.sort(key=lambda it: (it[0], it[1].fill_id))
+        paper_matching.sort(key=lambda it: (it[0], natural_fill_id_key(it[1].fill_id)))
         out_p = tuple(it[1] for it in paper_matching)
         next_p = (
             f"{paper_matching[-1][0]}:{paper_matching[-1][1].fill_id}" if paper_matching else cursor
@@ -1298,7 +1301,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
             matched_rows.sort(
                 key=lambda r: (
                     parse_saxo_timestamp_utc(r.get("ActivityTime")),
-                    str(r.get("LogId") or ""),
+                    natural_fill_id_key(str(r.get("LogId") or "")),
                 )
             )
             latest = matched_rows[-1]
@@ -1392,7 +1395,8 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
             if self._closed:
                 return
             self._closed = True
-        self._feed.disconnect()
+        if self._owns_feed:
+            self._feed.disconnect()
 
     def __enter__(self) -> Self:
         return self
