@@ -180,21 +180,31 @@ def to_decimal(value: Any, default: str | None = "0") -> Decimal:
 
 
 def format_saxo_number(val: Decimal) -> int | float:
-    """Format a validated `Decimal` into JSON-native `int` or `float` for Saxo JSON bodies.
+    """Format a validated finite `Decimal` into JSON-native `int` or `float` for Saxo bodies.
 
     Note: Saxo OpenAPI `/trade/v2/orders` schema requires JSON `Number` (not JSON string) for
     `Uic`, `Amount`, `OrderPrice`, `StopLimitPrice`, `TrailingStopDistanceToMarket`, and
     `TrailingStopStep`. Internal accounting always remains `Decimal`.
     """
+    if isinstance(val, bool) or not isinstance(val, Decimal) or not val.is_finite():
+        raise ContractError(f"[SAXO] Expected finite Decimal for JSON number, got {val!r}")
     norm = val.normalize()
     if norm == norm.to_integral_value():
         return int(norm)
     return float(val)
 
 
+_UPPERCASE_MONTH_HORIZONS: dict[str, int] = {
+    "1M": 43200,
+    "3M": 129600,
+}
+
+
 def resolve_saxo_chart_horizon(timeframe: str | int) -> int:
-    """Map timeframe string (`'1m'`, `'1h'`, `'1d'`, `'1M'`, or integer minutes) to Saxo Horizon."""
-    if isinstance(timeframe, int) and not isinstance(timeframe, bool):
+    """Map timeframe (`'1m'`, `'1h'`, `'1d'`, `'1M'`, `'3M'`, or int minutes) to Saxo Horizon."""
+    if isinstance(timeframe, bool):
+        raise ContractError("[SAXO] Chart timeframe must not be bool")
+    if isinstance(timeframe, int):
         if timeframe in SAXO_VALID_HORIZONS:
             return timeframe
         raise ContractError(
@@ -204,8 +214,14 @@ def resolve_saxo_chart_horizon(timeframe: str | int) -> int:
     raw = str(timeframe or "").strip()
     if not raw:
         raise ContractError("[SAXO] Chart timeframe must not be empty")
-    if raw == "1M":
-        return 43200
+    if len(raw) >= 2 and raw.endswith("M") and raw[:-1].isdigit():
+        if raw in _UPPERCASE_MONTH_HORIZONS:
+            return _UPPERCASE_MONTH_HORIZONS[raw]
+        raise ContractError(
+            f"[SAXO] Unsupported uppercase month timeframe {timeframe!r}; "
+            "supported month horizons are '1M' (43200) and '3M' (129600) "
+            "(use lowercase 'm' for minutes)"
+        )
     if raw.isdigit() and int(raw) in SAXO_VALID_HORIZONS:
         return int(raw)
     key = raw.lower()

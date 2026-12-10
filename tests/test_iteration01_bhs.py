@@ -131,3 +131,40 @@ def test_bhs02_live_host_allowlist_redirect_uri_rfc6749_and_expanded_redaction()
     assert "my_cid_111" not in redacted
     assert "my_ak_222" not in redacted
     assert "oauth_auth_code_333" not in redacted
+
+
+def test_bhs03_initial_margin_fallback_month_vs_minute_horizon_and_finite_number() -> None:
+    """BHS-03: Verify InitialMargin.MarginUsedByCurrentPositions, '3M' vs '3m', & finite numbers."""
+    from decimal import Decimal
+
+    from bt_api_saxo.containers import extract_saxo_balance_metrics
+    from bt_api_saxo.normalization import format_saxo_number, resolve_saxo_chart_horizon
+
+    metrics = extract_saxo_balance_metrics(
+        {
+            "Currency": "EUR",
+            "CashBalance": 50000.0,
+            "TotalValue": 52000.0,
+            "InitialMargin": {
+                "MarginAvailable": 44419.75,
+                "MarginUsedByCurrentPositions": 7580.25,
+            },
+        }
+    )
+    assert metrics["used_margin"] == Decimal("7580.25")
+    assert metrics["available_margin"] == Decimal("44419.75")
+
+    assert resolve_saxo_chart_horizon("3m") == 3
+    assert resolve_saxo_chart_horizon("3M") == 129600
+    assert resolve_saxo_chart_horizon("1m") == 1
+    assert resolve_saxo_chart_horizon("1M") == 43200
+    with pytest.raises(ContractError, match="month timeframe"):
+        resolve_saxo_chart_horizon("5M")
+    with pytest.raises(ContractError, match="bool"):
+        resolve_saxo_chart_horizon(True)
+
+    assert format_saxo_number(Decimal("100.00")) == 100
+    assert format_saxo_number(Decimal("242.55")) == 242.55
+    for bad_dec in (Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")):
+        with pytest.raises(ContractError, match="finite Decimal"):
+            format_saxo_number(bad_dec)

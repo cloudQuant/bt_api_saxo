@@ -115,7 +115,11 @@ def extract_saxo_balance_metrics(raw: Any) -> dict[str, Any]:
     used_raw = (
         data.get("MarginUsedByOpenPositions")
         if data.get("MarginUsedByOpenPositions") is not None
-        else init_margin.get("MarginUsedByOpenPositions")
+        else (
+            init_margin.get("MarginUsedByCurrentPositions")
+            if init_margin.get("MarginUsedByCurrentPositions") is not None
+            else init_margin.get("MarginUsedByOpenPositions")
+        )
     )
     used_margin = max(Decimal("0"), to_decimal(used_raw, "0"))
 
