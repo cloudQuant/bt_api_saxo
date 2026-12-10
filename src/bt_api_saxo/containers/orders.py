@@ -88,6 +88,28 @@ def extract_saxo_order_row(
                     for item in rel_open
                     if isinstance(item, Mapping) and item.get("OrderId")
                 )
+            if target_order_id:
+                want_single = target_order_id.strip()
+                raw_oid = raw.get("OrderId")
+                if raw_oid is not None:
+                    if str(raw_oid).strip() == want_single:
+                        return raw, tuple(dict.fromkeys(related_ids))
+                    if isinstance(sub_orders, list):
+                        for sub in sub_orders:
+                            if (
+                                isinstance(sub, Mapping)
+                                and str(sub.get("OrderId") or "").strip() == want_single
+                            ):
+                                return dict(sub), tuple(dict.fromkeys(related_ids))
+                    return {}, ()
+                if isinstance(sub_orders, list) and sub_orders:
+                    for sub in sub_orders:
+                        if (
+                            isinstance(sub, Mapping)
+                            and str(sub.get("OrderId") or "").strip() == want_single
+                        ):
+                            return dict(sub), tuple(dict.fromkeys(related_ids))
+                    return {}, ()
             if not raw.get("OrderId") and isinstance(sub_orders, list) and sub_orders:
                 first_sub = sub_orders[0]
                 if isinstance(first_sub, Mapping):

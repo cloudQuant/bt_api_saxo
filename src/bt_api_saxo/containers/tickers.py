@@ -32,6 +32,27 @@ __all__ = [
 ]
 
 
+def _quote_row_matches_target(
+    row: Mapping[str, Any],
+    *,
+    want_at: str | None,
+    want_uic: int | None,
+    require_explicit_uic: bool = False,
+) -> bool:
+    if want_uic is None:
+        return True
+    raw_uic = row.get("Uic")
+    if raw_uic is None:
+        return not require_explicit_uic
+    if isinstance(raw_uic, bool) or str(raw_uic).strip() != str(want_uic):
+        return False
+    if want_at and row.get("AssetType") is not None:
+        r_at = str(row.get("AssetType") or "").strip()
+        if r_at and r_at.lower() != want_at.lower():
+            return False
+    return True
+
+
 def extract_saxo_quote_row(
     raw: Any,
     *,
@@ -52,19 +73,36 @@ def extract_saxo_quote_row(
             rows = [r for r in data_list if isinstance(r, Mapping)]
             if want_uic is not None:
                 for r in rows:
-                    r_uic = r.get("Uic")
-                    r_at = str(r.get("AssetType") or "").strip()
-                    if str(r_uic) == str(want_uic) and (
-                        not want_at or r_at.lower() == want_at.lower()
+                    if _quote_row_matches_target(
+                        r,
+                        want_at=want_at,
+                        want_uic=want_uic,
+                        require_explicit_uic=True,
                     ):
                         return r
+                return {}
             return rows[0] if rows else {}
         snap = raw.get("Snapshot")
         if isinstance(snap, Mapping):
-            return dict(snap)
-        return raw
-    if isinstance(raw, list) and raw and isinstance(raw[0], Mapping):
-        return raw[0]
+            return (
+                dict(snap)
+                if _quote_row_matches_target(snap, want_at=want_at, want_uic=want_uic)
+                else {}
+            )
+        return raw if _quote_row_matches_target(raw, want_at=want_at, want_uic=want_uic) else {}
+    if isinstance(raw, list):
+        rows = [r for r in raw if isinstance(r, Mapping)]
+        if want_uic is not None:
+            for r in rows:
+                if _quote_row_matches_target(
+                    r,
+                    want_at=want_at,
+                    want_uic=want_uic,
+                    require_explicit_uic=True,
+                ):
+                    return r
+            return {}
+        return rows[0] if rows else {}
     return {}
 
 

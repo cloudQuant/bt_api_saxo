@@ -130,12 +130,25 @@ class SaxoBarData(BarData):
         symbol_name: str = "",
         asset_type: str = "STK",
         has_been_json_encoded: bool = False,
+        *,
+        horizon_minutes: int | None = None,
     ) -> None:
+        if horizon_minutes is not None and (
+            isinstance(horizon_minutes, bool)
+            or not isinstance(horizon_minutes, int)
+            or horizon_minutes <= 0
+        ):
+            from bt_api_base.contracts.errors import ContractError
+
+            raise ContractError(
+                f"[SAXO] horizon_minutes must be a positive integer, got {horizon_minutes!r}"
+            )
         isolated = snapshot_payload(bar_info)
         super().__init__(isolated, has_been_json_encoded)
         self.exchange_name = "SAXO"
         self.symbol_name = symbol_name
         self.asset_type = asset_type
+        self.horizon_minutes: int | None = horizon_minutes
         self.local_update_time = time.time()
         self.bar_data: Any = isolated if has_been_json_encoded else None
         self._dec_open: Decimal = Decimal("0")
@@ -165,7 +178,11 @@ class SaxoBarData(BarData):
             self._dec_volume = vol
             self.server_time = ts
             self.open_time = ts
-            self.close_time = ts
+            self.close_time = (
+                ts + float(self.horizon_minutes) * 60.0
+                if (ts is not None and self.horizon_minutes is not None)
+                else ts
+            )
             self.open_price = float(o_px)
             self.high_price = float(h_px)
             self.low_price = float(l_px)

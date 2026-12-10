@@ -29,13 +29,19 @@ def _extract_instrument_row(raw: Any, *, target_uic: int | None = None) -> Mappi
         if isinstance(raw.get("Data"), list):
             rows = [r for r in raw["Data"] if isinstance(r, Mapping)]
         else:
+            if target_uic is not None:
+                uic = raw.get("Uic") if raw.get("Uic") is not None else raw.get("Identifier")
+                if uic is not None and (
+                    isinstance(uic, bool) or str(uic).strip() != str(target_uic)
+                ):
+                    return {}
             return raw
     if not rows:
         return {}
     if target_uic is not None:
         for r in rows:
             uic = r.get("Uic") if r.get("Uic") is not None else r.get("Identifier")
-            if str(uic) == str(target_uic):
+            if not isinstance(uic, bool) and str(uic) == str(target_uic):
                 return r
         return {}
     return rows[0]

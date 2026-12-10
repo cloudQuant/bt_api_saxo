@@ -970,5 +970,103 @@ def test_ocr06_strict_make_order_side_bool_param_rejection_and_async_feed_surfac
         asyncio.run(feed.aclose())
 
 
+def test_ocr07_to_decimal_dos_guard_cross_symbol_container_isolation_and_bar_close_time(
+    saxo_router: SaxoMockRouter,
+) -> None:
+    """OCR-07: Bound to_decimal DoS, prevent cross-symbol/ID container fallback, set close_time."""
+    from bt_api_saxo.containers import (
+        SaxoBarData,
+        SaxoOrderData,
+        SaxoSymbolData,
+        SaxoTickerData,
+        extract_saxo_order_row,
+        extract_saxo_quote_row,
+    )
+    from bt_api_saxo.normalization import to_decimal
+
+    # 1. to_decimal rejects extreme exponents & >64-char numeric DoS payloads
+    with pytest.raises(ContractError, match="exponent out of bounds"):
+        to_decimal("1e99999999")
+    with pytest.raises(ContractError, match="exponent out of bounds"):
+        to_decimal(Decimal("1E+500"))
+    with pytest.raises(ContractError, match="64-character maximum"):
+        to_decimal("9" * 65)
+
+    # 2. Cross-symbol / cross-ID fallback isolation in quote, symbol, and order extractors
+    assert (
+        extract_saxo_quote_row(
+            {"Data": [{"Uic": 1650, "AssetType": "Stock", "Quote": {"Bid": 430.0}}]},
+            target_symbol="Stock:211",
+        )
+        == {}
+    )
+    assert (
+        extract_saxo_quote_row(
+            {"Uic": 1650, "AssetType": "Stock", "Quote": {"Bid": 430.0}},
+            target_symbol="Stock:211",
+        )
+        == {}
+    )
+    tk_mismatch = SaxoTickerData(
+        {"Uic": 1650, "AssetType": "Stock", "Quote": {"Bid": 430.0, "Ask": 430.1}},
+        "Stock:211",
+        has_been_json_encoded=True,
+    ).init_data()
+    assert tk_mismatch.get_bid_price() is None
+
+    sym_mismatch = SaxoSymbolData(
+        {"Uic": 1650, "AssetType": "Stock", "Symbol": "MSFT:xnas"},
+        has_been_json_encoded=True,
+        target_uic=211,
+    ).init_data()
+    assert sym_mismatch.uic is None
+
+    assert (
+        extract_saxo_order_row(
+            {"OrderId": "5008901", "Uic": 211, "AssetType": "Stock"},
+            target_order_id="9999999",
+        )
+        == ({}, ())
+    )
+    ord_mismatch = SaxoOrderData(
+        {"OrderId": "5008901", "Uic": 211, "AssetType": "Stock", "Amount": 10},
+        "Stock:211",
+        has_been_json_encoded=True,
+        target_order_id="9999999",
+    ).init_data()
+    assert ord_mismatch.get_order_id() is None
+
+    # 3. SaxoBarData close_time reflects horizon_minutes (both direct and via get_charts)
+    bar_1h = SaxoBarData(
+        {
+            "Time": "2026-12-10T14:00:00.000000Z",
+            "Open": 240.0,
+            "High": 242.0,
+            "Low": 239.5,
+            "Close": 241.5,
+            "Volume": 1200,
+        },
+        "Stock:211",
+        has_been_json_encoded=True,
+        horizon_minutes=60,
+    ).init_data()
+    assert bar_1h.open_time is not None and bar_1h.close_time is not None
+    assert bar_1h.close_time - bar_1h.open_time == pytest.approx(3600.0)
+
+    feed = SaxoRequestDataStock(
+        environment="simulation",
+        access_token="sim_bearer_001",
+        transport=saxo_router.sync_transport,
+    )
+    try:
+        charts = feed.get_charts("Stock:211", "1h", count=3).get_data()
+        assert charts
+        b0 = charts[0]
+        assert b0.get_close_time() - b0.get_open_time() == pytest.approx(3600.0)
+    finally:
+        feed.disconnect()
+
+
+
 
 

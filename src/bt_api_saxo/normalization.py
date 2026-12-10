@@ -160,10 +160,12 @@ __all__ = [
 
 
 def to_decimal(value: Any, default: str | None = "0") -> Decimal:
-    """Safely convert JSON int/str/Decimal/float into finite `Decimal`."""
+    """Safely convert JSON int/str/Decimal/float into bounded finite `Decimal`."""
     if isinstance(value, Decimal):
         if not value.is_finite():
             raise ContractError(f"[SAXO] Non-finite Decimal value: {value!r}")
+        if abs(int(value.as_tuple().exponent)) > 30:
+            raise ContractError(f"[SAXO] Decimal exponent out of bounds: {value!r}")
         return value
     if value is None or isinstance(value, bool):
         if default is None:
@@ -176,6 +178,10 @@ def to_decimal(value: Any, default: str | None = "0") -> Decimal:
         if default is None:
             raise ContractError("[SAXO] Empty string cannot be converted to Decimal")
         return Decimal(default)
+    if len(text) > 64:
+        raise ContractError(
+            f"[SAXO] Numeric literal exceeds 64-character maximum (len={len(text)})"
+        )
     try:
         dec = Decimal(text)
     except InvalidOperation as exc:
@@ -184,6 +190,8 @@ def to_decimal(value: Any, default: str | None = "0") -> Decimal:
         return Decimal(default)
     if not dec.is_finite():
         raise ContractError(f"[SAXO] Non-finite numeric literal {value!r}")
+    if abs(int(dec.as_tuple().exponent)) > 30:
+        raise ContractError(f"[SAXO] Numeric exponent out of bounds: {value!r}")
     return dec
 
 

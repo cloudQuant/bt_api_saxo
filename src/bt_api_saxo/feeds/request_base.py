@@ -1220,6 +1220,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
                         canon,
                         extra.get("asset_type", self.asset_type),
                         has_been_json_encoded=True,
+                        horizon_minutes=horizon,
                     ).freeze()
                     for sample in samples
                 ],
@@ -2086,6 +2087,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
                         canon,
                         e.get("asset_type", self.asset_type),
                         has_been_json_encoded=True,
+                        horizon_minutes=horizon,
                     ).freeze()
                     for sample in extract_saxo_chart_samples(d)
                 ],
