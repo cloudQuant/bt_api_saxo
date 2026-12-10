@@ -424,9 +424,16 @@ class SaxoRequestData(Feed, RestFeedMixin):
             tracker.entered = True
 
     def _build_headers(self, *, request_id: str | None = None) -> dict[str, str]:
-        tok = self.access_token
-        if not tok:
-            raise ContractError("[SAXO] Missing Bearer access_token for authenticated request")
+        with self._session_lock:
+            tok = self._token_state.access_token
+            if not tok:
+                raise ContractError(
+                    "[SAXO] Missing Bearer access_token for authenticated request"
+                )
+            if self._token_state.is_access_token_expired():
+                raise ContractError(
+                    "[SAXO] OAuth Bearer access_token has expired; refresh token before request"
+                )
         return build_saxo_bearer_headers(access_token=tok, request_id=request_id)
 
     def _update_tokens_and_metadata(

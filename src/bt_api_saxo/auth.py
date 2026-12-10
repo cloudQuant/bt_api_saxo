@@ -156,13 +156,15 @@ class SaxoTokenState:
         fallback_refresh_token: str = "",
         now_monotonic: float | None = None,
     ) -> SaxoTokenState:
-        raw_access = str(payload.get("access_token") or "").strip()
+        raw_access_in = str(payload.get("access_token") or "")
+        _reject_header_injection(raw_access_in, label="access_token")
+        raw_access = raw_access_in.strip()
         if not raw_access:
             raise ContractError("[SAXO] OAuth token response missing non-empty 'access_token'")
         clean_access = normalize_bearer_token(raw_access)
-        raw_refresh = str(payload.get("refresh_token") or fallback_refresh_token or "").strip()
-        if raw_refresh:
-            _reject_header_injection(raw_refresh, label="refresh_token")
+        raw_refresh_in = str(payload.get("refresh_token") or fallback_refresh_token or "")
+        _reject_header_injection(raw_refresh_in, label="refresh_token")
+        raw_refresh = raw_refresh_in.strip()
         tok_type = str(payload.get("token_type") or "Bearer").strip() or "Bearer"
         exp_in = _parse_positive_ttl(payload.get("expires_in"), label="expires_in")
         ref_exp_in = _parse_positive_ttl(
@@ -207,12 +209,13 @@ def _reject_header_injection(value: str, *, label: str) -> None:
 
 def normalize_bearer_token(raw_token: str) -> str:
     """Strip redundant `Bearer ` prefixes and reject empty or control-char tokens."""
-    text = str(raw_token or "").strip()
+    raw_str = str(raw_token or "")
+    _reject_header_injection(raw_str, label="access_token")
+    text = raw_str.strip()
     while text.lower().startswith("bearer "):
         text = text[7:].strip()
     if not text:
         raise ContractError("[SAXO] access_token must not be empty")
-    _reject_header_injection(text, label="access_token")
     if any(ch.isspace() for ch in text):
         raise ContractError("[SAXO] access_token must not contain whitespace")
     return text
@@ -230,23 +233,25 @@ def build_saxo_bearer_headers(
         "Authorization": f"Bearer {token}",
         "Accept": "application/json",
     }
-    if request_id is not None and request_id.strip():
-        clean_rid = request_id.strip()
-        _reject_header_injection(clean_rid, label="X-Request-Id")
-        headers["X-Request-Id"] = clean_rid
+    if request_id is not None:
+        _reject_header_injection(request_id, label="X-Request-Id")
+        if request_id.strip():
+            headers["X-Request-Id"] = request_id.strip()
     if extra_headers:
         for k, v in extra_headers.items():
-            clean_k = str(k).strip()
-            clean_v = str(v).strip()
-            _reject_header_injection(clean_k, label="header_name")
-            _reject_header_injection(clean_v, label=f"header[{clean_k}]")
-            headers[clean_k] = clean_v
+            raw_k = str(k)
+            raw_v = str(v)
+            _reject_header_injection(raw_k, label="header_name")
+            _reject_header_injection(raw_v, label=f"header[{raw_k.strip()}]")
+            headers[raw_k.strip()] = raw_v.strip()
     return headers
 
 
 def validate_pkce_code_verifier(code_verifier: str) -> str:
     """Validate RFC 7636 PKCE `code_verifier` (`43..128` unreserved ASCII chars)."""
-    cleaned = str(code_verifier or "").strip()
+    raw_str = str(code_verifier or "")
+    _reject_header_injection(raw_str, label="code_verifier")
+    cleaned = raw_str.strip()
     if not _PKCE_VERIFIER_RE.fullmatch(cleaned):
         raise ContractError(
             "[SAXO] PKCE code_verifier must be 43..128 characters from [A-Za-z0-9-._~]"
@@ -256,7 +261,7 @@ def validate_pkce_code_verifier(code_verifier: str) -> str:
 
 def generate_pkce_code_verifier(num_bytes: int = 32) -> str:
     """Generate a high-entropy RFC 7636 base64url `code_verifier` (32 octets -> 43 chars)."""
-    if num_bytes < 32 or num_bytes > 96:
+    if isinstance(num_bytes, bool) or num_bytes < 32 or num_bytes > 96:
         raise ContractError("[SAXO] PKCE num_bytes must be in 32..96 to yield 43..128 chars")
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(num_bytes)).rstrip(b"=").decode("ascii")
     return validate_pkce_code_verifier(verifier)
@@ -282,10 +287,11 @@ def generate_pkce_pair(num_bytes: int = 32) -> PkceChallengePair:
 
 def validate_redirect_uri(redirect_uri: str, *, allow_pkce_dynamic_port: bool = True) -> str:
     """Validate OAuth `redirect_uri` (TLS or localhost/loopback)."""
-    cleaned = str(redirect_uri or "").strip()
+    raw_str = str(redirect_uri or "")
+    _reject_header_injection(raw_str, label="redirect_uri")
+    cleaned = raw_str.strip()
     if not cleaned:
         raise ContractError("[SAXO] redirect_uri must not be empty")
-    _reject_header_injection(cleaned, label="redirect_uri")
     parsed = urllib.parse.urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").lower()
@@ -320,10 +326,11 @@ def build_oauth_authorize_url(
     custom_auth_url: str | None = None,
 ) -> str:
     """Construct Saxo OAuth 2.0 `/authorize` URL (Standard Auth Code or PKCE `S256`)."""
-    client_id = str(app_key or "").strip()
+    raw_ak = str(app_key or "")
+    _reject_header_injection(raw_ak, label="app_key")
+    client_id = raw_ak.strip()
     if not client_id:
         raise ContractError("[SAXO] app_key (client_id) must not be empty")
-    _reject_header_injection(client_id, label="app_key")
     clean_redirect = validate_redirect_uri(redirect_uri)
     profile = resolve_endpoint_profile(environment, custom_auth_url=custom_auth_url)
 
@@ -335,16 +342,17 @@ def build_oauth_authorize_url(
         ("response_type", "code"),
         ("client_id", client_id),
     ]
-    if state is not None and state.strip():
-        clean_state = state.strip()
-        _reject_header_injection(clean_state, label="state")
-        params.append(("state", clean_state))
+    if state is not None:
+        _reject_header_injection(state, label="state")
+        if state.strip():
+            params.append(("state", state.strip()))
     params.append(("redirect_uri", clean_redirect))
     if eff_challenge is not None:
-        clean_chal = str(eff_challenge).strip()
+        raw_chal = str(eff_challenge)
+        _reject_header_injection(raw_chal, label="code_challenge")
+        clean_chal = raw_chal.strip()
         if not clean_chal:
             raise ContractError("[SAXO] PKCE code_challenge must not be empty")
-        _reject_header_injection(clean_chal, label="code_challenge")
         params.append(("code_challenge", clean_chal))
         params.append(("code_challenge_method", "S256"))
 
@@ -354,12 +362,14 @@ def build_oauth_authorize_url(
 
 def build_basic_auth_header(app_key: str, app_secret: str) -> str:
     """Encode Confidential App credentials as `Basic base64(app_key:app_secret)`."""
-    k = str(app_key or "").strip()
-    s = str(app_secret or "").strip()
+    raw_k = str(app_key or "")
+    raw_s = str(app_secret or "")
+    _reject_header_injection(raw_k, label="app_key")
+    _reject_header_injection(raw_s, label="app_secret")
+    k = raw_k.strip()
+    s = raw_s.strip()
     if not k or not s:
         raise ContractError("[SAXO] Confidential OAuth requires both app_key and app_secret")
-    _reject_header_injection(k, label="app_key")
-    _reject_header_injection(s, label="app_secret")
     b64 = base64.b64encode(f"{k}:{s}".encode()).decode("ascii")
     return f"Basic {b64}"
 
@@ -375,11 +385,14 @@ def build_oauth_token_exchange_request(
     custom_auth_url: str | None = None,
 ) -> SaxoOAuthTokenRequest:
     """Prepare `POST {auth_base}/token` for exchanging an authorization `code`."""
-    clean_code = str(code or "").strip()
+    raw_code = str(code or "")
+    _reject_header_injection(raw_code, label="code")
+    clean_code = raw_code.strip()
     if not clean_code:
         raise ContractError("[SAXO] authorization code must not be empty")
-    _reject_header_injection(clean_code, label="code")
-    clean_client_id = str(app_key or "").strip()
+    raw_ak = str(app_key or "")
+    _reject_header_injection(raw_ak, label="app_key")
+    clean_client_id = raw_ak.strip()
     if not clean_client_id:
         raise ContractError("[SAXO] app_key (client_id) must not be empty")
     clean_redirect = validate_redirect_uri(redirect_uri)
@@ -422,10 +435,13 @@ def build_oauth_refresh_token_request(
     custom_auth_url: str | None = None,
 ) -> SaxoOAuthTokenRequest:
     """Prepare `POST {auth_base}/token` (`grant_type=refresh_token`) for Confidential or PKCE."""
-    clean_refresh = str(refresh_token or "").strip()
+    raw_rt = str(refresh_token or "")
+    _reject_header_injection(raw_rt, label="refresh_token")
+    clean_refresh = raw_rt.strip()
     if not clean_refresh:
         raise ContractError("[SAXO] refresh_token must not be empty")
-    _reject_header_injection(clean_refresh, label="refresh_token")
+    if app_key is not None:
+        _reject_header_injection(str(app_key), label="app_key")
     profile = resolve_endpoint_profile(environment, custom_auth_url=custom_auth_url)
 
     has_secret = bool(app_key and str(app_key).strip() and app_secret and str(app_secret).strip())

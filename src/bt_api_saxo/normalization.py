@@ -240,6 +240,9 @@ def derive_saxo_external_reference(
     explicit_reference: str | None = None,
 ) -> str:
     """Validate Saxo `ExternalReference` (`<= 50` chars; Saxo rejects orders with `> 50` chars)."""
+    for raw_in in (explicit_reference, client_order_id):
+        if raw_in is not None and any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in str(raw_in)):
+            raise ContractError("[SAXO] ExternalReference contains illegal control characters")
     candidate = (
         str(explicit_reference).strip()
         if explicit_reference is not None and str(explicit_reference).strip()
@@ -247,8 +250,6 @@ def derive_saxo_external_reference(
     )
     if not candidate:
         return ""
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate):
-        raise ContractError("[SAXO] ExternalReference contains illegal control characters")
     if len(candidate) > SAXO_MAX_EXTERNAL_REFERENCE_LEN:
         raise ContractError(
             f"[SAXO] ExternalReference length {len(candidate)} exceeds Saxo OpenAPI "

@@ -49,6 +49,7 @@ __all__ = [
     "extract_saxo_error_from_exception",
     "is_saxo_payload_success",
     "redact_saxo_sensitive_data",
+    "redact_saxo_structure",
 ]
 
 
@@ -96,6 +97,22 @@ _RATE_LIMIT_CODES: frozenset[str] = frozenset(
 )
 
 
+_SENSITIVE_MAP_KEYS: frozenset[str] = frozenset(
+    {
+        "access_token",
+        "refresh_token",
+        "code_verifier",
+        "client_secret",
+        "app_secret",
+        "app_key",
+        "client_id",
+        "authorization",
+        "authorization_code",
+        "password",
+    }
+)
+
+
 def redact_saxo_sensitive_data(
     text: str,
     binding: CredentialBinding | None = None,
@@ -108,6 +125,29 @@ def redact_saxo_sensitive_data(
     redacted = _OAUTH_CODE_QUERY_RE.sub(r"\1***REDACTED***", redacted)
     redacted = _TOKEN_KV_RE.sub(r"\1\2***REDACTED***", redacted)
     return redact_sensitive_text(redacted, binding)
+
+
+def redact_saxo_structure(
+    value: Any,
+    binding: CredentialBinding | None = None,
+) -> Any:
+    """Recursively scrub sensitive credentials inside error context dicts, lists, and strings."""
+    if isinstance(value, str):
+        return redact_saxo_sensitive_data(value, binding)
+    if isinstance(value, Mapping):
+        scrubbed: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if key_str.strip().lower() in _SENSITIVE_MAP_KEYS:
+                scrubbed[key_str] = "***REDACTED***"
+            else:
+                scrubbed[key_str] = redact_saxo_structure(v, binding)
+        return scrubbed
+    if isinstance(value, list):
+        return [redact_saxo_structure(item, binding) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_saxo_structure(item, binding) for item in value)
+    return value
 
 
 def _format_model_state(model_state: Any) -> str:
@@ -292,12 +332,28 @@ class SaxoErrorTranslator(DeclarativeErrorTranslator):
         extracted = extract_saxo_error_entry(raw_error)
         if extracted is None:
             return None
-        code_str, msg_str = extracted
-        normalized = dict(raw_error)
+        code_str, raw_msg_str = extracted
+        msg_str = redact_saxo_sensitive_data(raw_msg_str)
+        safe_raw = redact_saxo_structure(raw_error)
+        normalized = dict(safe_raw) if isinstance(safe_raw, Mapping) else {}
         normalized["ErrorCode"] = code_str
         normalized["Message"] = msg_str
         if code_str in cls.ERROR_MAP:
-            return super().translate(normalized, venue)
+            err = super().translate(normalized, venue)
+            if err is not None:
+                return UnifiedError(
+                    code=err.code,
+                    category=err.category,
+                    venue=err.venue,
+                    message=redact_saxo_sensitive_data(err.message),
+                    original_error=(
+                        redact_saxo_sensitive_data(err.original_error)
+                        if err.original_error is not None
+                        else None
+                    ),
+                    context=redact_saxo_structure(err.context),
+                )
+            return None
         # Case-insensitive fallback lookup
         upper_code = code_str.upper()
         for k, (u_code, def_msg) in cls.ERROR_MAP.items():
@@ -308,7 +364,7 @@ class SaxoErrorTranslator(DeclarativeErrorTranslator):
                     venue=venue,
                     message=msg_str or def_msg,
                     original_error=f"{code_str}: {msg_str}",
-                    context={"raw_response": raw_error},
+                    context={"raw_response": safe_raw},
                 )
         return UnifiedError(
             code=UnifiedErrorCode.ORDER_ERROR
@@ -320,7 +376,7 @@ class SaxoErrorTranslator(DeclarativeErrorTranslator):
             venue=venue,
             message=msg_str or code_str,
             original_error=f"{code_str}: {msg_str}",
-            context={"raw_response": raw_error},
+            context={"raw_response": safe_raw},
         )
 
 

@@ -121,10 +121,11 @@ def encode_saxo_path_param(name: str, value: object) -> str:
     """Validate and percent-encode a Saxo OpenAPI path parameter against traversal/injection."""
     if value is None or isinstance(value, bool):
         raise ContractError(f"[SAXO] Path parameter {name!r} must be a non-empty string or int")
-    raw = str(value).strip()
+    raw_unstripped = str(value)
+    _reject_control_chars(raw_unstripped, label=f"path_param[{name}]")
+    raw = raw_unstripped.strip()
     if not raw:
         raise ContractError(f"[SAXO] Path parameter {name!r} must not be empty")
-    _reject_control_chars(raw, label=f"path_param[{name}]")
     if any(ch in raw for ch in ("\\", "?", "#")):
         raise ContractError(f"[SAXO] Illegal URI metacharacters in {name!r}: {raw!r}")
 
@@ -153,10 +154,11 @@ def encode_saxo_path_param(name: str, value: object) -> str:
 
 def validate_saxo_relative_path(raw_path: str) -> str:
     """Validate a relative Saxo OpenAPI path against SSRF scheme/host overrides & traversal."""
-    cleaned = str(raw_path or "").strip()
+    raw_unstripped = str(raw_path or "")
+    _reject_control_chars(raw_unstripped, label="request_path")
+    cleaned = raw_unstripped.strip()
     if not cleaned:
         raise ContractError("[SAXO] Request path must not be empty")
-    _reject_control_chars(cleaned, label="request_path")
     if "://" in cleaned or cleaned.startswith("//"):
         raise ContractError(f"[SAXO] Absolute or protocol-relative path forbidden: {raw_path!r}")
     if any(ch in cleaned for ch in ("\\", "?", "#")) or any(ch.isspace() for ch in cleaned):
