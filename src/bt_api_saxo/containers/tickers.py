@@ -100,23 +100,27 @@ class SaxoTickerData(TickerData):
         self.prev_close: float | None = None
         self.vol_24h: float | None = None
         self.all_data: dict[str, Any] | None = None
+        self._cached_decimals: Mapping[str, Decimal | None] | None = None
         self.has_been_init_data = False
 
-    def extract_decimals(self) -> dict[str, Decimal | None]:
-        """Extract exact `Decimal` quote prices & BBO sizes without binary float drift."""
-        if not self.has_been_init_data:
-            self.init_data()
-        row = extract_saxo_quote_row(self.ticker_data, target_symbol=self.symbol_name)
+    @staticmethod
+    def _compute_decimals(row: Mapping[str, Any]) -> dict[str, Decimal | None]:
         quote = as_mapping(row.get("Quote"))
         pinfo = as_mapping(row.get("PriceInfo"))
         pdet = as_mapping(row.get("PriceInfoDetails"))
         depth = as_mapping(row.get("MarketDepth"))
 
         def _pos_dec(val: Any) -> Decimal | None:
-            if val is None or str(val).strip() == "":
+            if val is None or isinstance(val, bool) or str(val).strip() == "":
                 return None
             dec = to_decimal(val, "0")
             return dec if dec > Decimal("0") else None
+
+        def _non_neg_dec(val: Any) -> Decimal | None:
+            if val is None or isinstance(val, bool) or str(val).strip() == "":
+                return None
+            dec = to_decimal(val, None)
+            return dec if dec >= Decimal("0") else None
 
         bid_px = _pos_dec(quote.get("Bid"))
         ask_px = _pos_dec(quote.get("Ask"))
@@ -162,9 +166,18 @@ class SaxoTickerData(TickerData):
             "high": _pos_dec(pinfo.get("High")),
             "low": _pos_dec(pinfo.get("Low")),
             "prev_close": _pos_dec(pdet.get("LastClose")),
-            "volume": _pos_dec(pdet.get("Volume")),
-            "last_size": _pos_dec(pdet.get("LastTradedSize")),
+            "volume": _non_neg_dec(pdet.get("Volume")),
+            "last_size": _non_neg_dec(pdet.get("LastTradedSize")),
         }
+
+    def extract_decimals(self) -> dict[str, Decimal | None]:
+        """Extract exact `Decimal` quote prices & BBO sizes without binary float drift."""
+        if not self.has_been_init_data:
+            self.init_data()
+        if self._cached_decimals is not None:
+            return dict(self._cached_decimals)
+        row = extract_saxo_quote_row(self.ticker_data, target_symbol=self.symbol_name)
+        return self._compute_decimals(row)
 
     def init_data(self) -> Self:
         if self.has_been_init_data:
@@ -192,8 +205,9 @@ class SaxoTickerData(TickerData):
             self.display_symbol = str(disp["Symbol"]).strip()
 
         self.server_time = parse_epoch_seconds(row.get("LastUpdated"))
+        decs = self._compute_decimals(row)
+        self._cached_decimals = decs
         self.has_been_init_data = True
-        decs = self.extract_decimals()
 
         self.last_price = float(decs["last_price"]) if decs["last_price"] is not None else None
         self.bid_price = float(decs["bid_price"]) if decs["bid_price"] is not None else None

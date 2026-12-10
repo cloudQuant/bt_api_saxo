@@ -847,5 +847,47 @@ def test_bhs08_thread_safety_codec_session_adapter_and_oauth_refresh_serializati
         feed.disconnect()
 
 
+def test_bhs09_container_zero_volume_decimal_caching_server_time_and_trade_coid() -> None:
+    """BHS-09: Preserve 0.0 volume, cache frozen Decimals, set book server_time & trade coid."""
+    from decimal import Decimal
+
+    from bt_api_saxo.containers import SaxoOrderBookData, SaxoTickerData, SaxoTradeData
+    from tests.conftest import load_golden
+
+    # 1. Market-open 0.0 Volume & LastTradedSize preserved as Decimal('0.0') on frozen TickerData
+    tk_payload = load_golden("infoprice_stock.json")
+    tk_payload["PriceInfoDetails"]["Volume"] = 0.0
+    tk_payload["PriceInfoDetails"]["LastTradedSize"] = 0
+    tk = SaxoTickerData(tk_payload, "Stock:211", "STK", has_been_json_encoded=True)
+    tk.freeze()
+    assert tk.is_frozen() is True
+    decs = tk.extract_decimals()
+    assert decs["volume"] == Decimal("0.0")
+    assert decs["last_size"] == Decimal("0")
+    # Returned dict copy cannot mutate frozen cached decimals
+    decs["volume"] = Decimal("999")
+    assert tk.extract_decimals()["volume"] == Decimal("0.0")
+
+    # 2. SaxoOrderBookData preserves LastUpdated server_time & freeze-safe cached Decimal levels
+    fx_depth = load_golden("infoprice_fx_depth.json")
+    ob = SaxoOrderBookData(fx_depth, "FxSpot:21", "FX", has_been_json_encoded=True)
+    ob.freeze()
+    assert ob.is_frozen() is True
+    srv_ts = ob.get_server_time()
+    assert srv_ts is not None and srv_ts > 0
+    bids, asks = ob.extract_decimal_levels()
+    assert len(bids) == 3 and len(asks) == 3
+    assert bids[0][0] < asks[0][0]
+
+    # 3. SaxoTradeData extracts ExternalReference -> client_order_id and freeze-safe get_all_data()
+    acts = load_golden("order_activities_and_errors.json")["order_activities"]
+    tr = SaxoTradeData(acts, "Stock:211", "STK", has_been_json_encoded=True)
+    tr.freeze()
+    assert tr.is_frozen() is True
+    assert tr.get_client_order_id() == "coid-fill-001"
+    assert tr.get_all_data()["client_order_id"] == "coid-fill-001"
+
+
+
 
 

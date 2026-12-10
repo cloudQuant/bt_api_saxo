@@ -100,6 +100,7 @@ class SaxoTradeData(TradeData):
 
         self.trade_id = str(row.get("LogId") or row.get("FillId") or "").strip() or None
         self.order_id = str(row.get("OrderId") or "").strip() or None
+        self.client_order_id = str(row.get("ExternalReference") or "").strip() or None
         side_raw = str(row.get("BuySell") or "").strip().upper()
         self.trade_side = side_raw if side_raw in {"BUY", "SELL"} else None
         self.trade_type = str(row.get("OrderType") or "").strip() or None
@@ -122,5 +123,23 @@ class SaxoTradeData(TradeData):
         disp = as_mapping(row.get("DisplayAndFormat"))
         self.trade_fee = opt_decimal_float(row.get("Commission")) or 0.0
         self.trade_fee_symbol = str(disp.get("Currency") or row.get("Currency") or "USD")
+        self.all_data = {
+            "exchange_name": self.exchange_name,
+            "symbol_name": self.symbol_name,
+            "local_update_time": self.local_update_time,
+            "asset_type": self.asset_type,
+            "server_time": self.server_time,
+            "trade_symbol_name": self.trade_symbol_name,
+            "trade_side": self.trade_side,
+            "trade_price": self.trade_price,
+            "trade_volume": self.trade_volume,
+            "trade_type": self.trade_type,
+            "trade_time": self.trade_time,
+            "trade_fee_symbol": self.trade_fee_symbol,
+            "trade_fee": self.trade_fee,
+            "client_order_id": self.client_order_id,
+            "order_id": self.order_id,
+            "trade_id": self.trade_id,
+        }
         self.has_been_init_data = True
         return self

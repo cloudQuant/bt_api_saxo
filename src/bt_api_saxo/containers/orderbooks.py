@@ -14,7 +14,12 @@ from typing import Any
 from bt_api_base._compat import Self
 from bt_api_base.containers.orderbooks.orderbook import OrderBookData
 
-from bt_api_saxo.containers._helpers import as_mapping, decode_saxo_json, snapshot_payload
+from bt_api_saxo.containers._helpers import (
+    as_mapping,
+    decode_saxo_json,
+    parse_epoch_seconds,
+    snapshot_payload,
+)
 from bt_api_saxo.containers.tickers import extract_saxo_quote_row
 from bt_api_saxo.normalization import to_decimal
 from bt_api_saxo.symbol_codec import normalize_saxo_asset_type
@@ -73,17 +78,23 @@ class SaxoOrderBookData(OrderBookData):
         self.symbol_name = symbol_name
         self.asset_type = asset_type
         self.local_update_time = time.time()
+        self.server_time: float | None = None
         self.sequence: int | None = None
+        self._cached_decimal_levels: (
+            tuple[tuple[tuple[Decimal, Decimal], ...], tuple[tuple[Decimal, Decimal], ...]] | None
+        ) = None
         self.has_been_init_data = False
 
     def _resolve_levels(
         self,
     ) -> tuple[
         str,
+        float | None,
         tuple[tuple[Decimal, Decimal, int], ...],
         tuple[tuple[Decimal, Decimal, int], ...],
     ]:
         row = extract_saxo_quote_row(self.order_book_data, target_symbol=self.symbol_name)
+        srv_time = parse_epoch_seconds(row.get("LastUpdated"))
         raw_at = row.get("AssetType")
         raw_uic = row.get("Uic")
         if raw_at is not None and raw_uic is not None:
@@ -139,7 +150,7 @@ class SaxoOrderBookData(OrderBookData):
             if a_px > Decimal("0"):
                 asks = ((a_px, a_sz, 0),)
 
-        return sym_out, bids, asks
+        return sym_out, srv_time, bids, asks
 
     def init_data(self) -> Self:
         if self.has_been_init_data:
@@ -150,14 +161,19 @@ class SaxoOrderBookData(OrderBookData):
             )
             self.has_been_json_encoded = True
 
-        sym_out, bids, asks = self._resolve_levels()
+        sym_out, srv_time, bids, asks = self._resolve_levels()
         self.order_book_symbol_name = sym_out
+        self.server_time = srv_time
         self.bid_price_list = [float(px) for px, _qty, _cnt in bids]
         self.bid_volume_list = [float(qty) for _px, qty, _cnt in bids]
         self.bid_trade_nums = [cnt for _px, _qty, cnt in bids]
         self.ask_price_list = [float(px) for px, _qty, _cnt in asks]
         self.ask_volume_list = [float(qty) for _px, qty, _cnt in asks]
         self.ask_trade_nums = [cnt for _px, _qty, cnt in asks]
+        self._cached_decimal_levels = (
+            tuple((px, qty) for px, qty, _ in bids),
+            tuple((px, qty) for px, qty, _ in asks),
+        )
         self.has_been_init_data = True
         return self
 
@@ -167,7 +183,9 @@ class SaxoOrderBookData(OrderBookData):
         """Return exact `(bids, asks)` tuples in `Decimal` without float loss."""
         if not self.has_been_init_data:
             self.init_data()
-        _sym, bids, asks = self._resolve_levels()
+        if self._cached_decimal_levels is not None:
+            return self._cached_decimal_levels
+        _sym, _srv, bids, asks = self._resolve_levels()
         return (
             tuple((px, qty) for px, qty, _ in bids),
             tuple((px, qty) for px, qty, _ in asks),
