@@ -17,7 +17,13 @@ Grounded in official Saxo Bank OpenAPI Reference Documentation:
 
 from __future__ import annotations
 
+import re
+import urllib.parse
+from collections.abc import Mapping
+from typing import Any
+
 from bt_api_base.containers.exchanges.exchange_data import ExchangeData
+from bt_api_base.contracts.errors import ContractError
 
 from bt_api_saxo.environment import (
     SaxoEnvironment,
@@ -92,13 +98,92 @@ SAXO_KLINE_HORIZONS: dict[str, int] = {
     "1M": 43200,
 }
 
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
 __all__ = [
     "SAXO_KLINE_HORIZONS",
     "SAXO_REST_PATHS",
     "SaxoExchangeData",
     "SaxoExchangeDataFx",
     "SaxoExchangeDataStock",
+    "encode_saxo_path_param",
+    "format_saxo_rest_path",
+    "validate_saxo_relative_path",
 ]
+
+
+def _reject_control_chars(value: str, *, label: str) -> None:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ContractError(f"[SAXO] {label} contains illegal control characters")
+
+
+def encode_saxo_path_param(name: str, value: object) -> str:
+    """Validate and percent-encode a Saxo OpenAPI path parameter against traversal/injection."""
+    if value is None or isinstance(value, bool):
+        raise ContractError(f"[SAXO] Path parameter {name!r} must be a non-empty string or int")
+    raw = str(value).strip()
+    if not raw:
+        raise ContractError(f"[SAXO] Path parameter {name!r} must not be empty")
+    _reject_control_chars(raw, label=f"path_param[{name}]")
+    if any(ch in raw for ch in ("\\", "?", "#")):
+        raise ContractError(f"[SAXO] Illegal URI metacharacters in {name!r}: {raw!r}")
+
+    if name == "OrderIds":
+        parts = [part.strip() for part in raw.split(",") if part.strip()]
+        if not parts:
+            raise ContractError("[SAXO] OrderIds must contain at least one OrderId")
+        for part in parts:
+            if part in {".", ".."} or not _SAFE_ID_RE.fullmatch(part):
+                raise ContractError(f"[SAXO] Invalid OrderId {part!r} inside OrderIds")
+        return ",".join(urllib.parse.quote(part, safe="") for part in parts)
+
+    if any(ch.isspace() for ch in raw) or raw in {".", ".."}:
+        raise ContractError(f"[SAXO] Unsafe path segment for {name!r}: {raw!r}")
+
+    if name == "ClientKey":
+        # Saxo ClientKey is Base64-like and may legitimately include '/', '+', '='
+        if ".." in raw:
+            raise ContractError(f"[SAXO] Unsafe traversal sequence in ClientKey: {raw!r}")
+        return urllib.parse.quote(raw, safe="")
+
+    if "/" in raw or "%" in raw or ".." in raw or not _SAFE_ID_RE.fullmatch(raw):
+        raise ContractError(f"[SAXO] Invalid path parameter {name!r}: {raw!r}")
+    return urllib.parse.quote(raw, safe="")
+
+
+def validate_saxo_relative_path(raw_path: str) -> str:
+    """Validate a relative Saxo OpenAPI path against SSRF scheme/host overrides & traversal."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        raise ContractError("[SAXO] Request path must not be empty")
+    _reject_control_chars(cleaned, label="request_path")
+    if "://" in cleaned or cleaned.startswith("//"):
+        raise ContractError(f"[SAXO] Absolute or protocol-relative path forbidden: {raw_path!r}")
+    if any(ch in cleaned for ch in ("\\", "?", "#")) or any(ch.isspace() for ch in cleaned):
+        raise ContractError(
+            f"[SAXO] Path must not contain query/fragment/backslash/whitespace: {raw_path!r}"
+        )
+    normalized = cleaned if cleaned.startswith("/") else f"/{cleaned}"
+    if "//" in normalized:
+        raise ContractError(f"[SAXO] Empty double-slash segment forbidden in path: {raw_path!r}")
+    segments = normalized.split("/")[1:]
+    if any(seg in {".", ".."} for seg in segments):
+        raise ContractError(f"[SAXO] Directory traversal forbidden in path: {raw_path!r}")
+    return normalized
+
+
+def format_saxo_rest_path(
+    template: str,
+    path_params: Mapping[str, Any] | None = None,
+) -> str:
+    """Format a Saxo OpenAPI path template using strictly encoded path parameters."""
+    if not path_params:
+        if "{" in template or "}" in template:
+            raise ContractError(f"[SAXO] Missing path_params for template {template!r}")
+        return validate_saxo_relative_path(template)
+    encoded = {str(k): encode_saxo_path_param(str(k), v) for k, v in path_params.items()}
+    formatted = template.format(**encoded)
+    return validate_saxo_relative_path(formatted)
 
 
 class SaxoExchangeData(ExchangeData):
@@ -151,7 +236,7 @@ class SaxoExchangeData(ExchangeData):
 
     def get_rest_url(self, key: str, **params: object) -> tuple[str, str]:
         method = self.get_rest_method(key)
-        path = self.get_rest_path(key).format(**params)
+        path = format_saxo_rest_path(self.get_rest_path(key), params if params else None)
         return method, f"{self.rest_url}{path}"
 
 

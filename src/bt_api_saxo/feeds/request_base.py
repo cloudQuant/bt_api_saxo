@@ -70,7 +70,11 @@ from bt_api_saxo.environment import (
     resolve_endpoint_profile,
 )
 from bt_api_saxo.errors import SaxoErrorTranslator, is_saxo_payload_success
-from bt_api_saxo.exchange_data import SaxoExchangeData
+from bt_api_saxo.exchange_data import (
+    SaxoExchangeData,
+    format_saxo_rest_path,
+    validate_saxo_relative_path,
+)
 from bt_api_saxo.normalization import (
     SAXO_DURATION_TYPES,
     SAXO_PLACEABLE_ORDER_TYPES,
@@ -472,14 +476,10 @@ class SaxoRequestData(Feed, RestFeedMixin):
         if endpoint_key_or_path in self._params.rest_paths:
             resolved_method = (method or self._params.get_rest_method(endpoint_key_or_path)).upper()
             template = self._params.get_rest_path(endpoint_key_or_path)
-            resolved_path = template.format(**dict(path_params)) if path_params else template
+            resolved_path = format_saxo_rest_path(template, path_params)
         else:
             resolved_method = (method or "GET").upper()
-            resolved_path = (
-                endpoint_key_or_path
-                if endpoint_key_or_path.startswith("/")
-                else f"/{endpoint_key_or_path}"
-            )
+            resolved_path = validate_saxo_relative_path(endpoint_key_or_path)
 
         headers = self._build_headers(request_id=request_id)
         eff_encoding: PayloadEncoding = (
@@ -532,14 +532,10 @@ class SaxoRequestData(Feed, RestFeedMixin):
         if endpoint_key_or_path in self._params.rest_paths:
             resolved_method = (method or self._params.get_rest_method(endpoint_key_or_path)).upper()
             template = self._params.get_rest_path(endpoint_key_or_path)
-            resolved_path = template.format(**dict(path_params)) if path_params else template
+            resolved_path = format_saxo_rest_path(template, path_params)
         else:
             resolved_method = (method or "GET").upper()
-            resolved_path = (
-                endpoint_key_or_path
-                if endpoint_key_or_path.startswith("/")
-                else f"/{endpoint_key_or_path}"
-            )
+            resolved_path = validate_saxo_relative_path(endpoint_key_or_path)
 
         headers = self._build_headers(request_id=request_id)
         eff_encoding: PayloadEncoding = (
