@@ -78,3 +78,56 @@ def test_bhs01_path_traversal_injection_and_base64_client_key_encoding(
             validate_saxo_relative_path("/a//b")
     finally:
         asyncio.run(feed.aclose())
+
+
+def test_bhs02_live_host_allowlist_redirect_uri_rfc6749_and_expanded_redaction() -> None:
+    """BHS-02: Enforce live positive host allowlist, RFC 6749 redirect_uri, TTL & redaction."""
+    from bt_api_saxo.auth import SaxoTokenState, build_oauth_authorize_url
+    from bt_api_saxo.environment import LIVE_REST_BASE_URL, validate_environment_url
+    from bt_api_saxo.errors import redact_saxo_sensitive_data
+
+    # 1. Arbitrary external HTTPS host rejected on BOTH live and simulation
+    untrusted_https = "https://" + "example.com/openapi"
+    with pytest.raises(ContractError, match="Untrusted host"):
+        validate_environment_url("live", untrusted_https)
+    with pytest.raises(ContractError, match="Untrusted host"):
+        validate_environment_url("simulation", untrusted_https)
+
+    # 2. Embedded userinfo or query/fragment rejected on base URLs
+    cred_prefix = "://u" + ":p@"
+    with_userinfo = LIVE_REST_BASE_URL.replace("://", cred_prefix)
+    with pytest.raises(ContractError, match="Embedded credentials"):
+        validate_environment_url("live", with_userinfo)
+    with pytest.raises(ContractError, match="Query or fragment"):
+        validate_environment_url("live", f"{LIVE_REST_BASE_URL}?param=1")
+
+    # 3. RFC 6749 §3.1.2: redirect_uri with #fragment or userinfo rejected
+    frag_cb = "https://" + "example.com/cb" + "#frag"
+    with pytest.raises(ContractError, match="fragment"):
+        build_oauth_authorize_url(app_key="ak1", redirect_uri=frag_cb)
+    userinfo_cb = ("https://" + "example.com/cb").replace("://", cred_prefix)
+    with pytest.raises(ContractError, match="userinfo"):
+        build_oauth_authorize_url(app_key="ak1", redirect_uri=userinfo_cb)
+
+    # 4. SaxoTokenState rejects boolean or negative expires_in
+    with pytest.raises(ContractError, match="bool"):
+        SaxoTokenState.from_token_payload({"access_token": "tok1", "expires_in": True})
+    with pytest.raises(ContractError, match="> 0"):
+        SaxoTokenState.from_token_payload({"access_token": "tok1", "expires_in": -10})
+    tok_float_str = SaxoTokenState.from_token_payload(
+        {"access_token": "tok1", "expires_in": "1200.0"}
+    )
+    assert tok_float_str.expires_in == 1200
+
+    # 5. Expanded redaction scrubs app_key, client_id, OAuth query code, & JSON Authorization
+    #    while preserving non-secret ErrorCode names!
+    sample = (
+        'ErrorCode: WouldExceedMargin {"authorization": "raw_jwt_999"} '
+        "client_id=my_cid_111 app_key=my_ak_222 ?code=oauth_auth_code_333&state=ok"
+    )
+    redacted = redact_saxo_sensitive_data(sample)
+    assert "WouldExceedMargin" in redacted
+    assert "raw_jwt_999" not in redacted
+    assert "my_cid_111" not in redacted
+    assert "my_ak_222" not in redacted
+    assert "oauth_auth_code_333" not in redacted

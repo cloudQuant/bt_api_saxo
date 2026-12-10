@@ -164,11 +164,10 @@ class SaxoTokenState:
         if raw_refresh:
             _reject_header_injection(raw_refresh, label="refresh_token")
         tok_type = str(payload.get("token_type") or "Bearer").strip() or "Bearer"
-        exp_raw = payload.get("expires_in")
-        ref_exp_raw = payload.get("refresh_token_expires_in")
-        exp_in = int(exp_raw) if exp_raw is not None and str(exp_raw).isdigit() else None
-        ref_exp_in = (
-            int(ref_exp_raw) if ref_exp_raw is not None and str(ref_exp_raw).isdigit() else None
+        exp_in = _parse_positive_ttl(payload.get("expires_in"), label="expires_in")
+        ref_exp_in = _parse_positive_ttl(
+            payload.get("refresh_token_expires_in"),
+            label="refresh_token_expires_in",
         )
         return cls(
             access_token=clean_access,
@@ -178,6 +177,27 @@ class SaxoTokenState:
             refresh_token_expires_in=ref_exp_in,
             issued_at_monotonic=(time.monotonic() if now_monotonic is None else now_monotonic),
         )
+
+
+def _parse_positive_ttl(raw_val: Any, *, label: str) -> int | None:
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, bool):
+        raise ContractError(f"[SAXO] OAuth {label} must be a positive integer, got bool")
+    if isinstance(raw_val, int):
+        if raw_val <= 0:
+            raise ContractError(f"[SAXO] OAuth {label} must be > 0, got {raw_val}")
+        return raw_val
+    text = str(raw_val).strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+    except ValueError as exc:
+        raise ContractError(f"[SAXO] Invalid OAuth {label}: {raw_val!r}") from exc
+    if not num.is_integer() or int(num) <= 0:
+        raise ContractError(f"[SAXO] OAuth {label} must be a positive integer, got {raw_val!r}")
+    return int(num)
 
 
 def _reject_header_injection(value: str, *, label: str) -> None:
@@ -271,6 +291,12 @@ def validate_redirect_uri(redirect_uri: str, *, allow_pkce_dynamic_port: bool = 
     host = (parsed.hostname or "").lower()
     if scheme not in {"https", "http"} or not host:
         raise ContractError(f"[SAXO] Invalid OAuth redirect_uri: {redirect_uri!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ContractError("[SAXO] OAuth redirect_uri must not contain embedded userinfo")
+    if parsed.fragment:
+        raise ContractError(
+            "[SAXO] OAuth redirect_uri must not contain a URI fragment (RFC 6749 §3.1.2)"
+        )
     if scheme == "http" and host not in {"localhost", "127.0.0.1", "::1"}:
         raise ContractError(
             f"[SAXO] Non-HTTPS OAuth redirect_uri is only allowed on localhost/loopback, "

@@ -32,9 +32,13 @@ from bt_api_base.exceptions import RequestFailedError
 
 _BEARER_HEADER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*")
 _BASIC_HEADER_RE = re.compile(r"(?i)(Basic\s+)[A-Za-z0-9+/]+=*")
+_AUTH_FIELD_RE = re.compile(
+    r"(?i)([\"']?authorization[\"']?\s*[:=]\s*[\"']?(?:(?:Bearer|Basic)\s+)?)([^\s\"'&,}&]+)"
+)
+_OAUTH_CODE_QUERY_RE = re.compile(r"(?i)((?:^|[?&])code=)([^\s\"'&,}&]+)")
 _TOKEN_KV_RE = re.compile(
-    r"(?i)((?:access_token|refresh_token|code_verifier|client_secret|app_secret)"
-    r"[\"'\s:=]+)([^\s\"'&,}&]+)"
+    r"(?i)(?<![A-Za-z0-9_-])((?:access_token|refresh_token|code_verifier|client_secret"
+    r"|app_secret|app_key|client_id|authorization_code))([\"'\s:=]+)([^\s\"'&,}&]+)"
 )
 
 __all__ = [
@@ -96,11 +100,13 @@ def redact_saxo_sensitive_data(
     text: str,
     binding: CredentialBinding | None = None,
 ) -> str:
-    """Scrub Bearer tokens, Basic credentials, PKCE verifiers, and secret slot values."""
+    """Scrub Bearer tokens, Basic credentials, PKCE verifiers, OAuth codes, and client secrets."""
     redacted = str(text or "")
     redacted = _BEARER_HEADER_RE.sub(r"\1***REDACTED***", redacted)
     redacted = _BASIC_HEADER_RE.sub(r"\1***REDACTED***", redacted)
-    redacted = _TOKEN_KV_RE.sub(r"\1***REDACTED***", redacted)
+    redacted = _AUTH_FIELD_RE.sub(r"\1***REDACTED***", redacted)
+    redacted = _OAUTH_CODE_QUERY_RE.sub(r"\1***REDACTED***", redacted)
+    redacted = _TOKEN_KV_RE.sub(r"\1\2***REDACTED***", redacted)
     return redact_sensitive_text(redacted, binding)
 
 

@@ -173,6 +173,10 @@ def validate_environment_url(
 
     if scheme not in {"https", "wss", "http", "ws"} or not host:
         raise ContractError(f"[SAXO] Invalid {label} URL: {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ContractError(f"[SAXO] Embedded credentials forbidden in {label} URL")
+    if parsed.query or parsed.fragment:
+        raise ContractError(f"[SAXO] Query or fragment forbidden in base {label} URL: {url!r}")
 
     if host == DEPRECATED_STREAMING_HOST:
         raise ContractError(
@@ -193,6 +197,9 @@ def validate_environment_url(
             raise ContractError(
                 f"[SAXO] Environment 'live' is forbidden from targeting simulation host {host!r}"
             )
+        allowed_live_hosts = _LIVE_ONLY_HOSTS | frozenset({gateway_host})
+        if host not in allowed_live_hosts:
+            raise ContractError(f"[SAXO] Untrusted host {host!r} for environment='live'")
         if host == gateway_host:
             if path.startswith("/sim/") or path == "/sim":
                 raise ContractError(
