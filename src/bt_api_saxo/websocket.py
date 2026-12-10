@@ -1,0 +1,756 @@
+"""Official Saxo Bank OpenAPI Binary WebSocket Streaming client (`MarketStreamPort`).
+
+Grounded 1-to-1 in official Saxo Bank OpenAPI Streaming documentation & Feb 2025 release notes:
+- `https://www.developer.saxo/openapi/learn/streaming`
+- `https://www.developer.saxo/openapi/releasenotes/completed-planned-changes`
+
+Uses `SIM_STREAMING_WS_URL` / `LIVE_STREAMING_WS_URL` and `SIM_STREAMING_AUTH_URL` /
+`LIVE_STREAMING_AUTH_URL` resolved via `bt_api_saxo.environment.resolve_endpoint_profile`
+(superseding the legacy `streaming` subdomain deprecated after December 6, 2025).
+
+Binary Frame Layout (Little-Endian):
+- Bytes `0..7`   (`uint64`, `<Q`): `message_id` (passed as `messageId` query param on reconnect)
+- Bytes `8..9`   (`uint16`, `<H`): `reserved` (`0x0000`, ignored by client)
+- Byte  `10`     (`uint8`,  `B` ): `ref_id_size` (`N`)
+- Bytes `11..11+N` (ASCII bytes):  `reference_id` (subscription ReferenceId or `_heartbeat` /
+  `_disconnect` / `_resetsubscriptions`)
+- Byte  `11+N`   (`uint8`,  `B` ): `payload_format` (`0` = UTF-8 JSON, `1` = Protobuf)
+- Bytes `12+N..16+N` (`uint32`, `<I`): `payload_size` (`M`)
+- Bytes `16+N..16+N+M`: `payload` bytes
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import struct
+import threading
+import time
+import urllib.parse
+import uuid
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+import httpx
+from bt_api_base.contracts.envelopes import EventPage, StreamEventEnvelope, StreamGapNotice
+from bt_api_base.contracts.errors import (
+    ConsumerCapacityExceededError,
+    ContractError,
+    MalformedPayloadError,
+)
+from bt_api_base.contracts.models import (
+    BalanceSnapshot,
+    OrderBookSnapshot,
+    OrderLifecycleStatus,
+    OrderSide,
+    OrderSnapshot,
+    OrderType,
+    PositionSnapshot,
+    TickerSnapshot,
+)
+from bt_api_base.contracts.ports import MarketStreamPort
+
+from bt_api_saxo.auth import build_saxo_bearer_headers
+from bt_api_saxo.containers import (
+    SaxoOrderBookData,
+    SaxoTickerData,
+    as_mapping,
+    extract_saxo_balance_metrics,
+)
+from bt_api_saxo.environment import (
+    SaxoEndpointProfile,
+    SaxoEnvironment,
+    parse_saxo_environment,
+    resolve_endpoint_profile,
+)
+from bt_api_saxo.normalization import parse_saxo_timestamp_utc, to_decimal
+from bt_api_saxo.symbol_codec import (
+    SaxoSymbolCodec,
+    default_quantity_unit_for_asset_type,
+    normalize_saxo_asset_type,
+)
+
+PAYLOAD_FORMAT_JSON = 0
+PAYLOAD_FORMAT_PROTOBUF = 1
+
+CONTROL_REF_HEARTBEAT = "_heartbeat"
+CONTROL_REF_DISCONNECT = "_disconnect"
+CONTROL_REF_RESET_SUBSCRIPTIONS = "_resetsubscriptions"
+
+__all__ = [
+    "CONTROL_REF_DISCONNECT",
+    "CONTROL_REF_HEARTBEAT",
+    "CONTROL_REF_RESET_SUBSCRIPTIONS",
+    "PAYLOAD_FORMAT_JSON",
+    "PAYLOAD_FORMAT_PROTOBUF",
+    "SaxoDecodedWsFrame",
+    "SaxoMarketStream",
+    "decode_saxo_ws_frames",
+    "encode_saxo_ws_frame",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class SaxoDecodedWsFrame:
+    """One decoded Saxo OpenAPI binary WebSocket frame."""
+
+    message_id: int
+    reference_id: str
+    payload_format: int
+    raw_payload: bytes
+    json_payload: Any | None
+
+
+def encode_saxo_ws_frame(
+    *,
+    message_id: int,
+    reference_id: str,
+    payload: Any,
+    payload_format: int = PAYLOAD_FORMAT_JSON,
+    reserved: int = 0,
+) -> bytes:
+    """Encode a Saxo OpenAPI binary WebSocket frame (for testing and mock stream servers)."""
+    if message_id < 0:
+        raise ContractError("[SAXO] WebSocket message_id must be >= 0")
+    ref_bytes = reference_id.encode("ascii")
+    if not (1 <= len(ref_bytes) <= 255):
+        raise ContractError("[SAXO] WebSocket reference_id length must be 1..255 ASCII bytes")
+    if payload_format == PAYLOAD_FORMAT_JSON:
+        if isinstance(payload, bytes):
+            body_bytes = payload
+        elif isinstance(payload, str):
+            body_bytes = payload.encode("utf-8")
+        else:
+            body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    elif isinstance(payload, bytes):
+        body_bytes = payload
+    else:
+        raise ContractError("[SAXO] Protobuf payload_format=1 requires raw bytes")
+
+    header = struct.pack("<QHB", message_id, reserved, len(ref_bytes))
+    meta = struct.pack("<BI", payload_format, len(body_bytes))
+    return header + ref_bytes + meta + body_bytes
+
+
+def decode_saxo_ws_frames(buffer: bytes | bytearray | memoryview) -> tuple[SaxoDecodedWsFrame, ...]:
+    """Decode one or more concatenated Saxo binary WebSocket frames from a binary WS message."""
+    mv = memoryview(buffer)
+    total = len(mv)
+    offset = 0
+    frames: list[SaxoDecodedWsFrame] = []
+
+    while offset < total:
+        if offset + 11 > total:
+            raise MalformedPayloadError(
+                f"[SAXO] Truncated WebSocket binary header at byte {offset} (len={total})"
+            )
+        msg_id, _reserved, ref_len = struct.unpack_from("<QHB", mv, offset)
+        offset += 11
+        if ref_len == 0 or offset + ref_len + 5 > total:
+            raise MalformedPayloadError(
+                f"[SAXO] Truncated WebSocket reference_id/meta at byte {offset} (ref_len={ref_len})"
+            )
+        try:
+            ref_id = bytes(mv[offset : offset + ref_len]).decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise MalformedPayloadError("[SAXO] Non-ASCII WebSocket reference_id") from exc
+        offset += ref_len
+
+        payload_fmt, payload_len = struct.unpack_from("<BI", mv, offset)
+        offset += 5
+        if offset + payload_len > total:
+            raise MalformedPayloadError(
+                f"[SAXO] Truncated WebSocket payload: expected {payload_len} bytes, "
+                f"remaining {total - offset}"
+            )
+        payload_bytes = bytes(mv[offset : offset + payload_len])
+        offset += payload_len
+
+        parsed_json: Any | None = None
+        if payload_fmt == PAYLOAD_FORMAT_JSON and payload_len > 0:
+            try:
+                parsed_json = json.loads(payload_bytes.decode("utf-8"))
+            except Exception as exc:
+                raise MalformedPayloadError(
+                    f"[SAXO] Malformed UTF-8 JSON in WebSocket frame ref={ref_id!r}: {exc}"
+                ) from exc
+        frames.append(
+            SaxoDecodedWsFrame(
+                message_id=msg_id,
+                reference_id=ref_id,
+                payload_format=payload_fmt,
+                raw_payload=payload_bytes,
+                json_payload=parsed_json,
+            )
+        )
+
+    return tuple(frames)
+
+
+class SaxoMarketStream(MarketStreamPort):
+    """Protocol-compliant Saxo OpenAPI binary WebSocket stream (`MarketStreamPort`)."""
+
+    def __init__(
+        self,
+        *,
+        route: str = "SAXO___STK",
+        account_id: str = "saxo-sim",
+        environment: SaxoEnvironment | str = "simulation",
+        access_token: str = "",
+        context_id: str | None = None,
+        custom_ws_url: str | None = None,
+        max_queue_size: int = 4096,
+        subscription_sender: Callable[[str, str], None] | None = None,
+        reauth_transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.route = str(route or "SAXO___STK").strip().upper()
+        self.account_id = str(account_id or "saxo-sim").strip()
+        market_type = self.route.split("___", 1)[1] if "___" in self.route else "STK"
+        self._codec = SaxoSymbolCodec("FX" if market_type == "FX" else "STK")
+        self._environment: SaxoEnvironment = parse_saxo_environment(str(environment))
+        self._profile: SaxoEndpointProfile = resolve_endpoint_profile(
+            self._environment, custom_ws_url=custom_ws_url
+        )
+        self._access_token = str(access_token or "").strip()
+        self._context_id = (
+            str(context_id).strip()
+            if context_id and str(context_id).strip()
+            else f"btapi-{uuid.uuid4().hex[:12]}"
+        )
+        self._max_queue_size = max(16, int(max_queue_size))
+        self._subscription_sender = subscription_sender
+        self._reauth_transport = reauth_transport
+
+        self._lock = threading.RLock()
+        self._epoch = f"saxo-ws-{uuid.uuid4().hex[:12]}"
+        self._running = False
+        self._disconnected_by_server = False
+        self._recovery_required = False
+        self._session_generation = 1
+        self._sequence = 0
+        self._last_message_id: int | None = None
+        self._last_heartbeat_monotonic: float = 0.0
+        self._events: deque[StreamEventEnvelope] = deque()
+        self._topic_by_ref: dict[str, str] = {}
+        self._ref_by_topic: dict[str, str] = {}
+        self._disabled_refs: set[str] = set()
+        self._pending_reset_refs: set[str] = set()
+        self._quote_state_by_ref: dict[str, dict[str, Any]] = {}
+        self._ws_app: Any = None
+        self._ws_thread: threading.Thread | None = None
+
+    @property
+    def context_id(self) -> str:
+        return self._context_id
+
+    @property
+    def stream_epoch(self) -> str:
+        with self._lock:
+            return self._epoch
+
+    @property
+    def is_healthy(self) -> bool:
+        with self._lock:
+            return (
+                self._running and not self._disconnected_by_server and not self._recovery_required
+            )
+
+    @property
+    def last_message_id(self) -> int | None:
+        with self._lock:
+            return self._last_message_id
+
+    @property
+    def pending_reset_reference_ids(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(sorted(self._pending_reset_refs))
+
+    @property
+    def permanently_disabled_reference_ids(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(sorted(self._disabled_refs))
+
+    def build_connect_url(self, *, include_last_message_id: bool = True) -> str:
+        """Build official WebSocket connect URL with `contextId` (and optional `messageId`)."""
+        params: list[tuple[str, str]] = [("contextId", self._context_id)]
+        with self._lock:
+            if include_last_message_id and self._last_message_id is not None:
+                params.append(("messageId", str(self._last_message_id)))
+        return f"{self._profile.streaming_ws_url}?{urllib.parse.urlencode(params)}"
+
+    def build_reauthorize_url(self) -> str:
+        """Build official Feb-2025 WebSocket `PUT .../authorize?contextid=...` URL."""
+        query = urllib.parse.urlencode([("contextid", self._context_id)])
+        return f"{self._profile.streaming_auth_url}?{query}"
+
+    def reauthorize(self, new_access_token: str, *, timeout_sec: float = 10.0) -> int:
+        """Send `PUT .../streaming/ws/authorize?contextid=...` with fresh Bearer token."""
+        headers = build_saxo_bearer_headers(access_token=new_access_token)
+        url = self.build_reauthorize_url()
+        with httpx.Client(
+            timeout=timeout_sec,
+            follow_redirects=False,
+            verify=True,
+            transport=self._reauth_transport,
+        ) as client:
+            resp = client.put(url, headers=headers)
+        if resp.status_code >= 400:
+            raise ContractError(
+                f"[SAXO] Streaming re-authorization failed with HTTP {resp.status_code}"
+            )
+        with self._lock:
+            self._access_token = headers["Authorization"].split(" ", 1)[1]
+            self._session_generation += 1
+        return resp.status_code
+
+    def start(self, *, connect_network: bool = False) -> None:
+        """Start the stream lifecycle (opens background `websocket-client` only if requested)."""
+        with self._lock:
+            if self._running:
+                return
+            self._epoch = f"saxo-ws-{uuid.uuid4().hex[:12]}"
+            self._running = True
+            self._disconnected_by_server = False
+            self._recovery_required = False
+            self._last_heartbeat_monotonic = time.monotonic()
+
+        if connect_network:
+            self._start_network_socket()
+
+    def _start_network_socket(self) -> None:
+        try:
+            import websocket  # type: ignore[import-untyped]
+        except ImportError as exc:  # pragma: no cover
+            raise ContractError(
+                "[SAXO] Install optional dependency 'websocket-client>=1.6.0' for live WS"
+            ) from exc
+
+        headers = build_saxo_bearer_headers(access_token=self._access_token)
+        ws_headers = [f"{k}: {v}" for k, v in headers.items()]
+        url = self.build_connect_url()
+
+        def _on_message(_ws: Any, data: Any) -> None:
+            if isinstance(data, bytes | bytearray | memoryview):
+                with contextlib.suppress(Exception):
+                    self.ingest_binary_message(data)
+
+        def _on_close(_ws: Any, _code: Any, _msg: Any) -> None:
+            with self._lock:
+                self._running = False
+
+        app = websocket.WebSocketApp(
+            url,
+            header=ws_headers,
+            on_message=_on_message,
+            on_close=_on_close,
+        )
+        self._ws_app = app
+        thread = threading.Thread(target=app.run_forever, name="saxo-ws", daemon=True)
+        self._ws_thread = thread
+        thread.start()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._running = False
+            ws_app = self._ws_app
+            self._ws_app = None
+        if ws_app is not None:
+            with contextlib.suppress(Exception):
+                ws_app.close()
+
+    def subscribe(
+        self,
+        topics: Sequence[str],
+        *,
+        ack_timeout_sec: float = 5.0,
+    ) -> tuple[str, ...]:
+        """Register streaming topics (`quote:Stock:211`, `depth:FxSpot:21`, `orders`, etc.)."""
+        del ack_timeout_sec
+        accepted: list[str] = []
+        to_dispatch: list[tuple[str, str]] = []
+        with self._lock:
+            if not self._running:
+                raise ContractError("[SAXO] Cannot subscribe before SaxoMarketStream.start()")
+            for raw_topic in topics:
+                topic = self._normalize_topic(raw_topic)
+                ref_id = self._ref_by_topic.get(topic)
+                if ref_id is None:
+                    ref_id = f"ref_{len(self._ref_by_topic) + 1:04d}"
+                    self._ref_by_topic[topic] = ref_id
+                    self._topic_by_ref[ref_id] = topic
+                    to_dispatch.append((topic, ref_id))
+                accepted.append(topic)
+
+        if self._subscription_sender is not None:
+            for topic, ref_id in to_dispatch:
+                self._subscription_sender(topic, ref_id)
+        return tuple(accepted)
+
+    def reference_id_for_topic(self, topic: str) -> str | None:
+        norm = self._normalize_topic(topic)
+        with self._lock:
+            return self._ref_by_topic.get(norm)
+
+    def _normalize_topic(self, raw_topic: str) -> str:
+        clean = str(raw_topic or "").strip()
+        if not clean:
+            raise ContractError("[SAXO] Subscription topic must not be empty")
+        lower = clean.lower()
+        if lower in {"orders", "positions", "balances"}:
+            return lower
+        if ":" in clean:
+            prefix, rest = clean.split(":", 1)
+            p_low = prefix.strip().lower()
+            if p_low in {"quote", "ticker", "price", "depth", "orderbook"}:
+                canon = self._codec.to_canonical_symbol(rest.strip())
+                kind = "depth" if p_low in {"depth", "orderbook"} else "quote"
+                return f"{kind}:{canon}"
+        canon = self._codec.to_canonical_symbol(clean)
+        return f"quote:{canon}"
+
+    def _enqueue_locked(
+        self,
+        *,
+        payload: object,
+        dedup_key: str,
+        coalesceable: bool,
+    ) -> StreamEventEnvelope:
+        if coalesceable and len(self._events) >= self._max_queue_size:
+            for idx, existing in enumerate(self._events):
+                if existing.coalesceable:
+                    del self._events[idx]
+                    break
+        if len(self._events) >= self._max_queue_size:
+            raise ConsumerCapacityExceededError(
+                f"[{self.route}] Non-coalesceable Saxo stream buffer reached capacity "
+                f"({self._max_queue_size})"
+            )
+        self._sequence += 1
+        env = StreamEventEnvelope(
+            route=self.route,
+            account_id=self.account_id,
+            strategy_scope=None,
+            session_generation=self._session_generation,
+            stream_epoch=self._epoch,
+            sequence=self._sequence,
+            dedup_key=dedup_key,
+            payload=payload,
+            coalesceable=coalesceable,
+            occurred_at_utc=datetime.now(UTC),
+        )
+        self._events.append(env)
+        return env
+
+    def ingest_binary_message(
+        self,
+        raw_bytes: bytes | bytearray | memoryview,
+    ) -> tuple[SaxoDecodedWsFrame, ...]:
+        """Decode binary WebSocket message, process control frames, and enqueue L0 envelopes."""
+        frames = decode_saxo_ws_frames(raw_bytes)
+        with self._lock:
+            for frame in frames:
+                self._last_message_id = frame.message_id
+                self._process_frame_locked(frame)
+        return frames
+
+    def _process_frame_locked(self, frame: SaxoDecodedWsFrame) -> None:
+        ref = frame.reference_id
+        data = frame.json_payload
+
+        if ref == CONTROL_REF_HEARTBEAT:
+            self._last_heartbeat_monotonic = time.monotonic()
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, Mapping) and isinstance(item.get("Heartbeats"), list):
+                        for hb in item["Heartbeats"]:
+                            if (
+                                isinstance(hb, Mapping)
+                                and hb.get("Reason") == "SubscriptionPermanentlyDisabled"
+                                and hb.get("OriginatingReferenceId")
+                            ):
+                                self._disabled_refs.add(str(hb["OriginatingReferenceId"]))
+            return
+
+        if ref == CONTROL_REF_DISCONNECT:
+            self._disconnected_by_server = True
+            self._recovery_required = True
+            self._running = False
+            gap = StreamGapNotice(
+                route=self.route,
+                stream_epoch=self._epoch,
+                expected_sequence=self._sequence + 1,
+                observed_sequence=self._sequence + 1,
+                recovery_required=True,
+                reason="server_disconnect",
+            )
+            self._enqueue_locked(
+                payload=gap,
+                dedup_key=f"disconnect:{frame.message_id}",
+                coalesceable=False,
+            )
+            return
+
+        if ref == CONTROL_REF_RESET_SUBSCRIPTIONS:
+            targets: list[str] = []
+            items = (
+                data if isinstance(data, list) else ([data] if isinstance(data, Mapping) else [])
+            )
+            for item in items:
+                if isinstance(item, Mapping) and isinstance(item.get("TargetReferenceIds"), list):
+                    targets.extend(str(t) for t in item["TargetReferenceIds"] if t)
+            if not targets:
+                targets = list(self._topic_by_ref.keys())
+            self._pending_reset_refs.update(targets)
+            if any(
+                self._topic_by_ref.get(t) in {"orders", "positions", "balances"} for t in targets
+            ):
+                self._recovery_required = True
+                gap = StreamGapNotice(
+                    route=self.route,
+                    stream_epoch=self._epoch,
+                    expected_sequence=self._sequence + 1,
+                    observed_sequence=self._sequence + 1,
+                    recovery_required=True,
+                    reason="reset_subscriptions",
+                )
+                self._enqueue_locked(
+                    payload=gap,
+                    dedup_key=f"reset:{frame.message_id}",
+                    coalesceable=False,
+                )
+            return
+
+        if frame.payload_format != PAYLOAD_FORMAT_JSON or data is None:
+            return
+
+        topic = self._topic_by_ref.get(ref, ref)
+        if topic.startswith("quote:") or topic.startswith("depth:"):
+            kind, canon = topic.split(":", 1)
+            merged = self._merge_quote_delta_locked(ref, data)
+            if kind == "depth":
+                ob = SaxoOrderBookData(merged, canon, has_been_json_encoded=True)
+                bids, asks = ob.extract_decimal_levels()
+                snap_ob = OrderBookSnapshot(
+                    route=self.route,
+                    symbol=canon,
+                    bids=bids,
+                    asks=asks,
+                    sequence=frame.message_id,
+                    observed_at_utc=datetime.now(UTC),
+                )
+                self._enqueue_locked(
+                    payload=snap_ob,
+                    dedup_key=f"depth:{canon}:{frame.message_id}",
+                    coalesceable=True,
+                )
+            else:
+                tk = SaxoTickerData(merged, canon, has_been_json_encoded=True)
+                decs = tk.extract_decimals()
+                snap_tk = TickerSnapshot(
+                    route=self.route,
+                    symbol=canon,
+                    last_price=decs["last_price"],
+                    bid_price=decs["bid_price"],
+                    ask_price=decs["ask_price"],
+                    bid_size=decs["bid_size"],
+                    ask_size=decs["ask_size"],
+                    observed_at_utc=datetime.now(UTC),
+                )
+                self._enqueue_locked(
+                    payload=snap_tk,
+                    dedup_key=f"quote:{canon}:{frame.message_id}",
+                    coalesceable=True,
+                )
+            return
+
+        if topic == "balances" and isinstance(data, Mapping):
+            metrics = extract_saxo_balance_metrics(data)
+            bal = BalanceSnapshot(
+                route=self.route,
+                account_id=self.account_id,
+                currency=str(metrics["currency"]),
+                total=metrics["total_value"],
+                available=metrics["available_margin"],
+                locked=metrics["locked_total"],
+                observed_at_utc=datetime.now(UTC),
+            )
+            self._enqueue_locked(
+                payload=bal,
+                dedup_key=f"balance:{frame.message_id}",
+                coalesceable=False,
+            )
+            return
+
+        if topic == "orders":
+            rows = data if isinstance(data, list) else ([data] if isinstance(data, Mapping) else [])
+            for row in rows:
+                if not isinstance(row, Mapping) or row.get("__meta_deleted"):
+                    if isinstance(row, Mapping) and row.get("OrderId"):
+                        oid_del = str(row["OrderId"])
+                        del_snap = OrderSnapshot(
+                            route=self.route,
+                            account_id=self.account_id,
+                            symbol="Stock:211",
+                            order_id=oid_del,
+                            client_order_id=None,
+                            side=OrderSide.BUY,
+                            order_type=OrderType.LIMIT,
+                            status=OrderLifecycleStatus.CANCELED,
+                            quantity=Decimal("0"),
+                            filled_quantity=Decimal("0"),
+                            quantity_unit="shares",
+                            updated_at_utc=datetime.now(UTC),
+                        )
+                        self._enqueue_locked(
+                            payload=del_snap,
+                            dedup_key=f"order_del:{oid_del}:{frame.message_id}",
+                            coalesceable=False,
+                        )
+                    continue
+                ord_snap = self._project_ws_order(row)
+                if ord_snap is not None:
+                    self._enqueue_locked(
+                        payload=ord_snap,
+                        dedup_key=f"order:{ord_snap.order_id}:{frame.message_id}",
+                        coalesceable=False,
+                    )
+            return
+
+        if topic == "positions":
+            rows = data if isinstance(data, list) else ([data] if isinstance(data, Mapping) else [])
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                pos_snap = self._project_ws_position(row)
+                if pos_snap is not None:
+                    self._enqueue_locked(
+                        payload=pos_snap,
+                        dedup_key=f"pos:{pos_snap.symbol}:{frame.message_id}",
+                        coalesceable=False,
+                    )
+
+    def _merge_quote_delta_locked(self, ref: str, delta: Any) -> dict[str, Any]:
+        """Deep-merge Saxo partial delta JSON frames onto the subscription's cached state."""
+        if not isinstance(delta, Mapping):
+            return {}
+        state = self._quote_state_by_ref.setdefault(ref, {})
+        for k, v in delta.items():
+            if isinstance(v, Mapping) and isinstance(state.get(k), dict):
+                state[k].update(v)
+            elif isinstance(v, Mapping):
+                state[k] = dict(v)
+            else:
+                state[k] = v
+        return dict(state)
+
+    def _project_ws_order(self, row: Mapping[str, Any]) -> OrderSnapshot | None:
+        oid = str(row.get("OrderId") or "").strip()
+        raw_uic = row.get("Uic")
+        raw_at = row.get("AssetType")
+        if not oid or raw_uic is None or raw_at is None:
+            return None
+        norm_at = normalize_saxo_asset_type(str(raw_at))
+        canon = f"{norm_at}:{int(raw_uic)}"
+        side = (
+            OrderSide.SELL
+            if str(row.get("BuySell") or "").strip().upper() == "SELL"
+            else OrderSide.BUY
+        )
+        raw_ot = str(row.get("OpenOrderType") or row.get("OrderType") or "Limit").upper()
+        if raw_ot == "MARKET":
+            otype = OrderType.MARKET
+        elif raw_ot == "STOPLIMIT":
+            otype = OrderType.STOP_LIMIT
+        elif raw_ot.startswith(("STOP", "TRAILINGSTOP")):
+            otype = OrderType.STOP_MARKET
+        else:
+            otype = OrderType.LIMIT
+
+        st_raw = str(row.get("Status") or "Working").strip().upper()
+        if st_raw in {"FILLED", "FINALFILL"}:
+            status = OrderLifecycleStatus.FILLED
+        elif st_raw in {"PARTIALLYFILLED", "PARTIALFILL"}:
+            status = OrderLifecycleStatus.PARTIALLY_FILLED
+        elif st_raw in {"CANCELLED", "CANCELED"}:
+            status = OrderLifecycleStatus.CANCELED
+        elif st_raw == "REJECTED":
+            status = OrderLifecycleStatus.REJECTED
+        elif st_raw == "EXPIRED":
+            status = OrderLifecycleStatus.EXPIRED
+        elif st_raw in {"PLACED", "LOCKEDPLACEMENTPENDING"}:
+            status = OrderLifecycleStatus.SUBMITTED
+        else:
+            status = OrderLifecycleStatus.OPEN
+
+        qty = to_decimal(row.get("Amount"), "0")
+        filled = to_decimal(row.get("FilledAmount"), "0")
+        px_raw = row.get("Price") if row.get("Price") is not None else row.get("OrderPrice")
+        px = to_decimal(px_raw, "0") if px_raw is not None else None
+        q_unit = default_quantity_unit_for_asset_type(norm_at)
+        return OrderSnapshot(
+            route=self.route,
+            account_id=self.account_id,
+            symbol=canon,
+            order_id=oid,
+            client_order_id=str(row.get("ExternalReference") or "").strip() or None,
+            side=side,
+            order_type=otype,
+            status=status,
+            quantity=qty,
+            filled_quantity=filled,
+            quantity_unit=q_unit,
+            price=px if (px is not None and px > Decimal("0")) else None,
+            updated_at_utc=parse_saxo_timestamp_utc(row.get("OrderTime")),
+        )
+
+    def _project_ws_position(self, row: Mapping[str, Any]) -> PositionSnapshot | None:
+        base = as_mapping(row.get("PositionBase"), fallback=row)
+        view = as_mapping(row.get("PositionView"))
+        raw_uic = base.get("Uic")
+        raw_at = base.get("AssetType")
+        if raw_uic is None or raw_at is None:
+            return None
+        norm_at = normalize_saxo_asset_type(str(raw_at))
+        canon = f"{norm_at}:{int(raw_uic)}"
+        amt = to_decimal(base.get("Amount"), "0")
+        if amt == Decimal("0"):
+            return None
+        open_px = to_decimal(base.get("OpenPrice"), "0")
+        mark_px = to_decimal(view.get("CurrentPrice"), "0")
+        pnl = (
+            to_decimal(view.get("ProfitLossOnTrade"), "0")
+            if view.get("ProfitLossOnTrade") is not None
+            else None
+        )
+        return PositionSnapshot(
+            route=self.route,
+            account_id=self.account_id,
+            symbol=canon,
+            position_side="LONG" if amt > Decimal("0") else "SHORT",
+            quantity=abs(amt),
+            quantity_unit=default_quantity_unit_for_asset_type(norm_at),
+            avg_entry_price=open_px if open_px > Decimal("0") else None,
+            mark_price=mark_px if mark_px > Decimal("0") else None,
+            unrealized_pnl=pnl,
+            observed_at_utc=datetime.now(UTC),
+        )
+
+    def poll_events(self, *, after_sequence: int = 0, limit: int = 256) -> EventPage:
+        """Poll buffered `StreamEventEnvelope` items strictly after `after_sequence`."""
+        bounded_limit = max(1, int(limit))
+        with self._lock:
+            matching = [ev for ev in self._events if ev.sequence > after_sequence]
+            sliced = tuple(matching[:bounded_limit])
+            has_more = len(matching) > bounded_limit
+            next_seq = sliced[-1].sequence if sliced else after_sequence
+            return EventPage(
+                stream_epoch=self._epoch,
+                events=sliced,
+                next_after_sequence=next_seq,
+                has_more=has_more,
+                recovery_required=self._recovery_required,
+            )
