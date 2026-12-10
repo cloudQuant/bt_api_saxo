@@ -1,55 +1,74 @@
 [build-system]
-requires = ["setuptools>=64", "wheel"]
+requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "bt_api_saxo"
-version = "0.1.0"
-description = "Saxo broker plugin for bt_api"
+version = "1.0.0"
+description = "Saxo Bank OpenAPI Multi-Asset (Stocks, ETFs, CFDs, FX) L1 provider for bt_api (bt_api_base 1.x)"
 readme = "README.md"
 license = {text = "MIT"}
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 authors = [
     {name = "cloudQuant", email = "yunjinqi@gmail.com"},
 ]
+keywords = [
+    "bt_api",
+    "saxo",
+    "saxobank",
+    "openapi",
+    "stocks",
+    "fx",
+    "cfd",
+    "broker",
+    "algorithmic-trading",
+]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: Implementation :: CPython",
-    "License :: OSI Approved :: MIT License",
-    "Operating System :: POSIX :: Linux",
-    "Operating System :: Microsoft :: Windows",
-    "Operating System :: MacOS",
+    "Topic :: Office/Business :: Financial :: Investment",
 ]
 dependencies = [
-    "bt_api_base>=0.15,<1.0",
+    "bt_api_base>=1.0.0,<2.0.0",
 ]
 
 [project.urls]
 Homepage = "https://github.com/cloudQuant/bt_api_saxo"
 Repository = "https://github.com/cloudQuant/bt_api_saxo"
 
-[project.entry-points."bt_api.plugins"]
-saxo = "bt_api_saxo.plugin:register_plugin"
+[project.entry-points."bt_api.providers"]
+saxo = "bt_api_saxo.manifest:build_manifest"
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.0",
-    "pytest-asyncio>=0.21.0",
-    "ruff>=0.1.0",
+    "mypy>=1.11.0",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23.0",
+    "ruff>=0.6.0",
     "build>=1.2.1",
+]
+ws = [
+    "websocket-client>=1.6.0",
 ]
 
 [tool.setuptools.packages.find]
-where = ["."]
+where = ["src"]
 include = ["bt_api_saxo*"]
+
+[tool.setuptools.package-data]
+bt_api_saxo = ["py.typed"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py39"
+target-version = "py311"
 exclude = [
     ".git",
     "__pycache__",
@@ -61,19 +80,31 @@ exclude = [
 ]
 
 [tool.ruff.lint]
-select = ["E", "W", "F", "I", "N", "UP", "B", "C4", "SIM", "TCH", "RUF100", "S", "PERF", "PIE790"]
-ignore = ["E501", "B008", "N802", "N803", "S101", "TC002", "TC003", "UP045"]
+select = ["E", "W", "F", "I", "N", "UP", "B", "C4", "SIM", "TC", "RUF100", "S", "PERF", "PIE790"]
+ignore = ["B008", "N802", "N803", "S101", "TC001", "TC002", "TC003"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["bt_api_saxo"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S106", "S105", "S311", "E402", "PERF401", "N806", "S108"]
+"tests/**" = ["S105", "S106", "S108", "S311", "E402", "PERF401", "N806"]
 
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
 
+[tool.mypy]
+python_version = "3.11"
+follow_imports = "silent"
+ignore_missing_imports = true
+warn_unused_configs = true
+warn_return_any = true
+check_untyped_defs = true
+disallow_untyped_defs = true
+
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"
 markers = [
-    "unit: Unit tests (fast, no external dependencies)",
-    "integration: Integration tests (may require external services)",
+    "unit: Fast offline unit and contract tests",
+    "network: Live/Simulation network integration tests",
 ]

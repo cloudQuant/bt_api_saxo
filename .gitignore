@@ -1,8 +1,12 @@
 __pycache__/
-.pytest_cache/
-.ruff_cache/
+*.py[cod]
+*$py.class
 *.egg-info/
-build/
 dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .venv/
 venv/
+.env
