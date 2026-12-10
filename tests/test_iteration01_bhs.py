@@ -888,6 +888,29 @@ def test_bhs09_container_zero_volume_decimal_caching_server_time_and_trade_coid(
     assert tr.get_all_data()["client_order_id"] == "coid-fill-001"
 
 
+def test_bhs10_ci_workflow_least_privilege_and_gitignore_secret_hygiene() -> None:
+    """BHS-10: Verify least-privilege CI workflow and secret hygiene .gitignore rules."""
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    ci_file = repo_root / ".github" / "workflows" / "ci.yml"
+    gitignore_file = repo_root / ".gitignore"
+
+    assert ci_file.is_file()
+    ci_text = ci_file.read_text(encoding="utf-8")
+    assert "permissions:\n  contents: read" in ci_text
+    assert "persist-credentials: false" in ci_text
+    assert '"3.11"' in ci_text and '"3.12"' in ci_text
+    assert "ruff check --no-cache src tests" in ci_text
+    assert "mypy --config-file pyproject.toml src/bt_api_saxo tests" in ci_text
+    assert "pytest -W error::ResourceWarning tests/" in ci_text
+
+    gi_text = gitignore_file.read_text(encoding="utf-8")
+    for pattern in (".env.*", "*.pem", "*.key", "*secret*.json", "!tests/golden/*.json"):
+        assert pattern in gi_text
+
+
+
 
 
 

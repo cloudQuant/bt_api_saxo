@@ -9,4 +9,18 @@ build/
 .ruff_cache/
 .venv/
 venv/
+.coverage
+coverage.xml
+htmlcov/
+
+# Local credentials & key material
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*secret*.json
+.saxo_token*.json
+!tests/golden/*.json

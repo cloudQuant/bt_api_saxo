@@ -2,41 +2,47 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, dev]
   pull_request:
-    branches: [main, master]
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
-    name: Test (${{ matrix.python-version }})
+  lint-type-test:
+    name: Python ${{ matrix.python-version }} (ruff + strict mypy + L1/L0 pytest)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11"]
-
+        python-version: ["3.11", "3.12"]
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout bt_api_saxo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Set up Python
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install base dependencies
+      - name: Install dependencies
         run: |
-          pip install "bt_api_base>=0.15,<1.0"
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,ws]"
 
-      - name: Install package and test tools
-        run: |
-          pip install -e .
-          pip install pytest pytest-asyncio ruff build
+      - name: Run Ruff lint
+        run: ruff check --no-cache src tests
 
-      - name: Ruff
-        run: ruff check bt_api_saxo tests
+      - name: Run strict Mypy
+        run: mypy --config-file pyproject.toml src/bt_api_saxo tests
 
-      - name: Pytest
-        run: python -m pytest tests -q --tb=short
-
-      - name: Build package
-        run: python -m build
+      - name: Run deterministic L1/L0 contract tests
+        run: pytest -W error::ResourceWarning tests/ -q
