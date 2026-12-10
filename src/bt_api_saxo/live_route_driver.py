@@ -95,6 +95,7 @@ from bt_api_saxo.symbol_codec import (
     FX_ASSET_TYPES,
     build_default_saxo_specs,
     default_quantity_unit_for_asset_type,
+    ensure_symbol_matches_route,
     normalize_saxo_asset_type,
     parse_saxo_symbol,
 )
@@ -360,6 +361,11 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
     def canonical_symbol(self, symbol: str) -> str:
         return self._codec.to_canonical_symbol(symbol)
 
+    def _resolve_route_symbol(self, symbol: str) -> str:
+        canon = self.canonical_symbol(symbol)
+        ensure_symbol_matches_route(self.descriptor.route_key, canon)
+        return canon
+
     def native_symbol(self, symbol: str) -> str:
         return self._codec.to_native_symbol(symbol)
 
@@ -368,7 +374,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
         with self._lock:
             for sym in symbols:
                 if sym and str(sym).strip():
-                    canon = self.canonical_symbol(str(sym))
+                    canon = self._resolve_route_symbol(str(sym))
                     if canon not in self._subscribed:
                         self._subscribed.add(canon)
                         added.append(canon)
@@ -405,7 +411,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
     # Offline / Local Paper Deterministic Seeding Hooks
     # ------------------------------------------------------------------
     def seed_ticker(self, ticker: TickerSnapshot) -> None:
-        canon = self.canonical_symbol(ticker.symbol)
+        canon = self._resolve_route_symbol(ticker.symbol)
         if (
             ticker.bid_price is not None
             and ticker.ask_price is not None
@@ -436,7 +442,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
             self._emit_event(strategy_scope=scope, payload=ev, allow_coalesce=False)
 
     def seed_orderbook(self, book: OrderBookSnapshot) -> None:
-        canon = self.canonical_symbol(book.symbol)
+        canon = self._resolve_route_symbol(book.symbol)
         normalized = OrderBookSnapshot(
             route=self.descriptor.route_key,
             symbol=canon,
@@ -449,7 +455,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
             self._cache_put_locked(self._books, canon, normalized)
 
     def seed_bars(self, symbol: str, timeframe: str, bars: Sequence[BarSnapshot]) -> None:
-        canon = self.canonical_symbol(symbol)
+        canon = self._resolve_route_symbol(symbol)
         resolve_saxo_chart_horizon(timeframe)
         with self._lock:
             self._bars[(canon, str(timeframe).strip())] = tuple(bars)
@@ -458,14 +464,19 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
         """Ingest `/ref/v1/instruments/details` payload into spec & display-symbol caches."""
         projected = project_saxo_instrument_rules(payload, market_type=self._market_type)
         now_mono = time.monotonic()
+        ingested = 0
         with self._lock:
             for sp in projected:
                 canon = sp.instrument_id.canonical_symbol
+                norm_at, _uic = parse_saxo_symbol(canon)
+                if not self._belongs_to_route(norm_at):
+                    continue
                 self._specs[canon] = sp
                 self._specs_fetched_at[canon] = now_mono
                 if sp.instrument_id.base_ccy:
                     self._feed.register_display_symbol(sp.instrument_id.base_ccy, canon)
-        return len(projected)
+                ingested += 1
+        return ingested
 
     # ------------------------------------------------------------------
     # DirectWriteProviderPort (4 members)
@@ -544,7 +555,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
     # ------------------------------------------------------------------
     def get_instrument_spec(self, symbol: str, *, force_refresh: bool = False) -> InstrumentSpec:
         self._ensure_open()
-        canon = self.canonical_symbol(symbol)
+        canon = self._resolve_route_symbol(symbol)
         asset_type, _uic = parse_saxo_symbol(canon)
 
         if self.is_remote_backend and self._feed.has_credentials():
@@ -593,7 +604,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
 
     def get_ticker(self, symbol: str) -> TickerSnapshot:
         self._ensure_open()
-        canon = self.canonical_symbol(symbol)
+        canon = self._resolve_route_symbol(symbol)
 
         if self.is_remote_backend:
             self._require_remote_credentials("get_ticker")
@@ -650,7 +661,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
         self._ensure_open()
         if isinstance(depth, bool) or not isinstance(depth, int) or depth <= 0:
             raise ContractError(f"[SAXO] depth must be a positive integer, got {depth!r}")
-        canon = self.canonical_symbol(symbol)
+        canon = self._resolve_route_symbol(symbol)
         bounded = min(depth, 50)
 
         if self.is_remote_backend:
@@ -709,7 +720,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
         self._ensure_open()
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ContractError(f"[SAXO] limit must be a positive integer, got {limit!r}")
-        canon = self.canonical_symbol(symbol)
+        canon = self._resolve_route_symbol(symbol)
         resolve_saxo_chart_horizon(timeframe)
 
         if self.is_remote_backend:
@@ -1128,7 +1139,7 @@ class SaxoLiveRouteDriver(SaxoPaperExecutionMixin):
         client_order_id: str | None = None,
     ) -> OrderSnapshot | None:
         self._ensure_open()
-        canon = self.canonical_symbol(symbol)
+        canon = self._resolve_route_symbol(symbol)
         oid_clean = (
             str(order_id).strip() if order_id is not None and str(order_id).strip() else None
         )

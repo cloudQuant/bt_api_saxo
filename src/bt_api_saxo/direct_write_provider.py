@@ -77,6 +77,8 @@ from bt_api_saxo.normalization import (
 from bt_api_saxo.symbol_codec import (
     SaxoSymbolCodec,
     default_quantity_unit_for_asset_type,
+    ensure_symbol_matches_route,
+    is_asset_type_allowed_for_route,
     normalize_saxo_asset_type,
     parse_saxo_symbol,
 )
@@ -749,6 +751,7 @@ class SaxoDirectWriteProvider:
         try:
             validate_saxo_quantity_unit(self.route, request)
             saxo_at, uic, canon_sym = self._feed.resolve_symbol(request.symbol)
+            ensure_symbol_matches_route(self.route, canon_sym)
         except (UnsupportedQuantityConversionError, ContractError) as exc:
             return self._reject(grant, native_id, "IllegalInstrumentId", exc)
 
@@ -789,6 +792,18 @@ class SaxoDirectWriteProvider:
                 account_key=eff_ak or None,
                 external_reference=ext_ref,
             )
+            if isinstance(order_body.get("Orders"), list):
+                for leg_item in order_body["Orders"]:
+                    if isinstance(leg_item, Mapping) and leg_item.get("AssetType") is not None:
+                        leg_at = normalize_saxo_asset_type(str(leg_item["AssetType"]))
+                        if not is_asset_type_allowed_for_route(self.route, leg_at):
+                            return self._reject(
+                                grant,
+                                native_id,
+                                "IllegalInstrumentId",
+                                f"[{self.route}] Leg AssetType {leg_at!r} is not permitted "
+                                f"on route {self.route!r}",
+                            )
         except (CapabilityNotSupportedError, ContractError) as exc:
             return self._reject(grant, native_id, "InvalidRequest", exc)
 
@@ -1011,6 +1026,7 @@ class SaxoDirectWriteProvider:
 
         try:
             saxo_at, _uic, canon_sym = self._feed.resolve_symbol(request.symbol)
+            ensure_symbol_matches_route(self.route, canon_sym)
             if request.quantity_unit is not None:
                 validate_saxo_quantity_unit_value(self.route, canon_sym, request.quantity_unit)
         except (UnsupportedQuantityConversionError, ContractError) as exc:
@@ -1316,12 +1332,14 @@ class SaxoDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
-        if prior is not None and request.symbol and request.symbol.strip():
+        cancel_canon: str | None = None
+        if request.symbol and request.symbol.strip():
             try:
                 _at, _uic, cancel_canon = self._feed.resolve_symbol(request.symbol)
+                ensure_symbol_matches_route(self.route, cancel_canon)
             except ContractError as exc:
                 return self._reject(grant, native_id, "IllegalInstrumentId", exc)
-            if cancel_canon != prior.symbol:
+            if prior is not None and cancel_canon != prior.symbol:
                 return self._reject(
                     grant,
                     native_id,
@@ -1366,7 +1384,7 @@ class SaxoDirectWriteProvider:
             or self.lookup_strategy_id(target_oid)
         )
         default_fb = "FxSpot:21" if self.route.endswith("___FX") else "Stock:211"
-        sym_fb = prior.symbol if prior is not None else (request.symbol or default_fb)
+        sym_fb = prior.symbol if prior is not None else (cancel_canon or default_fb)
         snap = project_saxo_order_snapshot(
             payload,
             route=self.route,

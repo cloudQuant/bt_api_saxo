@@ -30,7 +30,11 @@ from bt_api_base.contracts.models import (
 )
 from bt_api_base.contracts.plugins import VenueNormalizationSpec
 
-from bt_api_saxo.symbol_codec import default_quantity_unit_for_asset_type, parse_saxo_symbol
+from bt_api_saxo.symbol_codec import (
+    default_quantity_unit_for_asset_type,
+    is_asset_type_allowed_for_route,
+    parse_saxo_symbol,
+)
 
 SAXO_MAX_EXTERNAL_REFERENCE_LEN = 50
 
@@ -332,13 +336,21 @@ def validate_saxo_quantity_unit_value(
     symbol: str,
     quantity_unit: str,
 ) -> None:
-    """Validate `quantity_unit` against target Saxo `AssetType` for orders and amendments."""
+    """Validate `quantity_unit` and asset-domain match against `route` for orders and amends."""
     norm_route = str(route or "SAXO___STK").strip().upper()
     market_type = norm_route.split("___", 1)[1] if "___" in norm_route else "STK"
+    parsed_explicit = False
     try:
         asset_type, _uic = parse_saxo_symbol(symbol)
+        parsed_explicit = True
     except Exception:
         asset_type = "FxSpot" if market_type == "FX" else "Stock"
+
+    if parsed_explicit and not is_asset_type_allowed_for_route(norm_route, asset_type):
+        raise ContractError(
+            f"[{norm_route}] Instrument {symbol!r} (AssetType={asset_type!r}) "
+            f"does not belong to route {norm_route!r}"
+        )
 
     expected_primary = default_quantity_unit_for_asset_type(asset_type, market_type=market_type)
     allowed: set[str] = {expected_primary, "lots"}

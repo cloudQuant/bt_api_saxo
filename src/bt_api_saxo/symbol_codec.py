@@ -82,9 +82,35 @@ __all__ = [
     "SaxoSymbolCodec",
     "build_default_saxo_specs",
     "default_quantity_unit_for_asset_type",
+    "ensure_symbol_matches_route",
+    "is_asset_type_allowed_for_route",
     "normalize_saxo_asset_type",
     "parse_saxo_symbol",
 ]
+
+
+def is_asset_type_allowed_for_route(route_or_market_type: str, asset_type: str) -> bool:
+    """Return `True` if `asset_type` belongs to `SAXO___FX` (`FX`) vs `SAXO___STK` (`STK`)."""
+    norm_at = normalize_saxo_asset_type(asset_type)
+    raw_route = str(route_or_market_type or "STK").strip().upper()
+    mt = raw_route.split("___", 1)[1].strip() if "___" in raw_route else raw_route
+    if mt == "FX":
+        return norm_at in FX_ASSET_TYPES
+    return norm_at not in FX_ASSET_TYPES
+
+
+def ensure_symbol_matches_route(
+    route_or_market_type: str,
+    canon_symbol: str,
+) -> tuple[str, int]:
+    """Ensure `canon_symbol` (`AssetType:Uic`) belongs to `route_or_market_type` fail-closed."""
+    asset_type, uic = parse_saxo_symbol(canon_symbol)
+    if not is_asset_type_allowed_for_route(route_or_market_type, asset_type):
+        raise ContractError(
+            f"[{route_or_market_type}] Saxo AssetType {asset_type!r} ({canon_symbol!r}) "
+            f"is not permitted on route {route_or_market_type!r}"
+        )
+    return asset_type, uic
 
 
 def normalize_saxo_asset_type(raw_asset_type: str) -> str:

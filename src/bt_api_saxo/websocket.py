@@ -72,6 +72,8 @@ from bt_api_saxo.normalization import parse_saxo_timestamp_utc, to_decimal
 from bt_api_saxo.symbol_codec import (
     SaxoSymbolCodec,
     default_quantity_unit_for_asset_type,
+    ensure_symbol_matches_route,
+    is_asset_type_allowed_for_route,
     normalize_saxo_asset_type,
 )
 
@@ -460,9 +462,11 @@ class SaxoMarketStream(MarketStreamPort):
             p_low = prefix.strip().lower()
             if p_low in {"quote", "ticker", "price", "depth", "orderbook"}:
                 canon = self._codec.to_canonical_symbol(rest.strip())
+                ensure_symbol_matches_route(self.route, canon)
                 kind = "depth" if p_low in {"depth", "orderbook"} else "quote"
                 return f"{kind}:{canon}"
         canon = self._codec.to_canonical_symbol(clean)
+        ensure_symbol_matches_route(self.route, canon)
         return f"quote:{canon}"
 
     def _enqueue_locked(
@@ -651,6 +655,13 @@ class SaxoMarketStream(MarketStreamPort):
                     if oid_raw:
                         self._ws_raw_orders_by_id.pop(oid_raw, None)
                         prev = self._ws_orders_by_id.pop(oid_raw, None)
+                        if prev is None and row.get("AssetType") is not None:
+                            try:
+                                del_at = normalize_saxo_asset_type(str(row["AssetType"]))
+                            except ContractError:
+                                continue
+                            if not is_asset_type_allowed_for_route(self.route, del_at):
+                                continue
                         del_snap = self._build_deleted_ws_order_locked(oid_raw, row, prev)
                         self._enqueue_locked(
                             payload=del_snap,
@@ -781,7 +792,12 @@ class SaxoMarketStream(MarketStreamPort):
         raw_at = row.get("AssetType")
         if not oid or raw_uic is None or raw_at is None:
             return None
-        norm_at = normalize_saxo_asset_type(str(raw_at))
+        try:
+            norm_at = normalize_saxo_asset_type(str(raw_at))
+        except ContractError:
+            return None
+        if not is_asset_type_allowed_for_route(self.route, norm_at):
+            return None
         canon = f"{norm_at}:{int(raw_uic)}"
         side = (
             OrderSide.SELL
@@ -842,7 +858,12 @@ class SaxoMarketStream(MarketStreamPort):
         raw_at = base.get("AssetType")
         if raw_uic is None or raw_at is None:
             return None
-        norm_at = normalize_saxo_asset_type(str(raw_at))
+        try:
+            norm_at = normalize_saxo_asset_type(str(raw_at))
+        except ContractError:
+            return None
+        if not is_asset_type_allowed_for_route(self.route, norm_at):
+            return None
         canon = f"{norm_at}:{int(raw_uic)}"
         amt = to_decimal(base.get("Amount"), "0")
         if amt == Decimal("0"):
