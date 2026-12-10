@@ -112,6 +112,73 @@ class WireEntryTracker:
     entered: bool = False
 
 
+def _require_int(value: Any, name: str, *, min_value: int | None = None) -> int:
+    """Validate an integer parameter fail-closed (rejecting `bool` as `int`)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ContractError(f"[SAXO] {name} must be an integer, got {value!r}")
+    if min_value is not None and value < min_value:
+        raise ContractError(f"[SAXO] {name} must be >= {min_value}, got {value!r}")
+    return value
+
+
+def _parse_make_order_side_and_type(
+    *,
+    order_type: str,
+    price: Any,
+    extra_data: Any,
+    kwargs: Mapping[str, Any],
+) -> tuple[str, str]:
+    """Strictly resolve `(BuySell, SaxoOrderType)` for `make_order` / `async_make_order`."""
+    explicit_side = (
+        kwargs.get("side")
+        if kwargs.get("side") is not None
+        else (extra_data.get("side") if isinstance(extra_data, Mapping) else None)
+    )
+    ot_str = str(order_type or "").strip()
+    if explicit_side is not None:
+        s_norm = str(explicit_side).strip().lower()
+        if s_norm not in {"buy", "sell"}:
+            raise ContractError(
+                f"[SAXO] make_order side must be 'buy' or 'sell', got {explicit_side!r}"
+            )
+        side = "Buy" if s_norm == "buy" else "Sell"
+        if "-" in ot_str:
+            prefix, suffix = ot_str.split("-", 1)
+            p_low = prefix.strip().lower()
+            if p_low in {"buy", "sell"} and p_low != s_norm:
+                raise ContractError(
+                    f"[SAXO] make_order side {explicit_side!r} conflicts with "
+                    f"order_type {order_type!r}"
+                )
+            clean_otype = suffix.strip() if p_low in {"buy", "sell"} else ot_str
+        elif ot_str.lower() in {"buy", "sell", ""}:
+            clean_otype = "Market" if price is None else "Limit"
+        else:
+            clean_otype = ot_str
+        return side, clean_otype
+
+    if "-" in ot_str:
+        prefix, suffix = ot_str.split("-", 1)
+        p_low = prefix.strip().lower()
+        if p_low not in {"buy", "sell"} or not suffix.strip():
+            raise ContractError(
+                f"[SAXO] make_order requires explicit side ('buy'/'sell') or "
+                f"'<side>-<order_type>', got {order_type!r}"
+            )
+        return ("Buy" if p_low == "buy" else "Sell"), suffix.strip()
+
+    if ot_str.lower() in {"buy", "sell"}:
+        return (
+            "Buy" if ot_str.lower() == "buy" else "Sell",
+            "Market" if price is None else "Limit",
+        )
+
+    raise ContractError(
+        f"[SAXO] make_order requires explicit side ('buy'/'sell') or "
+        f"'<side>-<order_type>', got {order_type!r}"
+    )
+
+
 def build_default_saxo_rate_limiter(
     *,
     session_orders_per_sec: int = 1,
@@ -798,6 +865,52 @@ class SaxoRequestData(Feed, RestFeedMixin):
                 self.get_accounts_me()
         return self.account_key, self.client_key
 
+    async def _async_ensure_account_and_client_keys(self) -> tuple[str, str]:
+        ak = self.account_key
+        ck = self.client_key
+        if ak and ck:
+            return ak, ck
+        with contextlib.suppress(Exception):
+            resp = await self.async_request("get_client_me", operation_kind="read")
+            raw = resp.get_input_data()
+            if isinstance(raw, Mapping) and is_saxo_payload_success(raw):
+                new_ck = str(raw.get("ClientKey") or "").strip() or None
+                new_ak = (
+                    str(raw.get("DefaultAccountKey") or "").strip()
+                    if not self.account_key
+                    else None
+                )
+                if new_ck or new_ak:
+                    self._update_tokens_and_metadata(account_key=new_ak, client_key=new_ck)
+        ak = self.account_key
+        ck = self.client_key
+        if not ak or not ck:
+            with contextlib.suppress(Exception):
+                resp2 = await self.async_request("get_accounts_me", operation_kind="read")
+                raw2 = resp2.get_input_data()
+                if (
+                    isinstance(raw2, Mapping)
+                    and isinstance(raw2.get("Data"), list)
+                    and raw2["Data"]
+                ):
+                    first = raw2["Data"][0]
+                    if isinstance(first, Mapping):
+                        new_ak2 = (
+                            str(first.get("AccountKey") or "").strip()
+                            if not self.account_key
+                            else None
+                        )
+                        new_ck2 = (
+                            str(first.get("ClientKey") or "").strip()
+                            if not self.client_key
+                            else None
+                        )
+                        if new_ak2 or new_ck2:
+                            self._update_tokens_and_metadata(
+                                account_key=new_ak2, client_key=new_ck2
+                            )
+        return self.account_key, self.client_key
+
     # ------------------------------------------------------------------
     # Reference Data (`/ref/v1/instruments` & `/details`)
     # ------------------------------------------------------------------
@@ -812,9 +925,11 @@ class SaxoRequestData(Feed, RestFeedMixin):
         skip: int = 0,
         account_key: str | None = None,
     ) -> RequestData:
+        top_int = _require_int(top, "top", min_value=1)
+        skip_int = _require_int(skip, "skip", min_value=0)
         params: dict[str, Any] = {
-            "$top": max(1, int(top)),
-            "$skip": max(0, int(skip)),
+            "$top": top_int,
+            "$skip": skip_int,
             "IncludeNonTradable": "true" if include_non_tradable else "false",
         }
         if keywords and keywords.strip():
@@ -889,10 +1004,12 @@ class SaxoRequestData(Feed, RestFeedMixin):
         *,
         account_key: str | None = None,
     ) -> RequestData:
-        if not uics:
+        if isinstance(uics, str | bytes) or not uics:
             raise ContractError("[SAXO] list_instrument_details requires at least one Uic")
+        if isinstance(asset_types, str | bytes) or not asset_types:
+            raise ContractError("[SAXO] list_instrument_details requires at least one AssetType")
         params: dict[str, Any] = {
-            "Uics": ",".join(str(int(u)) for u in uics),
+            "Uics": ",".join(str(_require_int(u, "uic", min_value=1)) for u in uics),
             "AssetTypes": ",".join(normalize_saxo_asset_type(a) for a in asset_types),
         }
         eff_ak = account_key or self.account_key
@@ -998,11 +1115,12 @@ class SaxoRequestData(Feed, RestFeedMixin):
         eff_ak = account_key or self.account_key
         if eff_ak:
             args["AccountKey"] = eff_ak
+        rate_int = _require_int(refresh_rate_ms, "refresh_rate_ms", min_value=1)
         body: dict[str, Any] = {
             "Arguments": args,
             "ContextId": str(context_id).strip(),
             "ReferenceId": str(reference_id).strip(),
-            "RefreshRate": max(100, int(refresh_rate_ms)),
+            "RefreshRate": max(100, rate_int),
         }
         return self.request("create_infoprice_subscription", body=body, operation_kind="read")
 
@@ -1016,6 +1134,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
         refresh_rate_ms: int = 1000,
         account_key: str | None = None,
     ) -> RequestData:
+        rate_int = _require_int(refresh_rate_ms, "refresh_rate_ms", min_value=1)
         saxo_at, uic, _canon = self.resolve_symbol(symbol)
         args: dict[str, Any] = {
             "Uic": uic,
@@ -1038,7 +1157,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
             "Arguments": args,
             "ContextId": str(context_id).strip(),
             "ReferenceId": str(reference_id).strip(),
-            "RefreshRate": max(100, int(refresh_rate_ms)),
+            "RefreshRate": max(100, rate_int),
         }
         return self.request("create_price_subscription", body=body, operation_kind="read")
 
@@ -1069,9 +1188,10 @@ class SaxoRequestData(Feed, RestFeedMixin):
         account_key: str | None = None,
     ) -> RequestData:
         """Fetch historical OHLC bars from official `GET /chart/v3/charts` (max 1200 samples)."""
+        count_int = _require_int(count, "count", min_value=1)
         saxo_at, uic, canon = self.resolve_symbol(symbol)
         horizon = resolve_saxo_chart_horizon(timeframe)
-        bounded_count = min(max(1, int(count)), 1200)
+        bounded_count = min(count_int, 1200)
         params: dict[str, Any] = {
             "Uic": uic,
             "AssetType": saxo_at,
@@ -1152,7 +1272,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
             normalize_func=_norm,
         )
 
-    def place_order(
+    def _build_place_order_wire_body(
         self,
         symbol: str,
         *,
@@ -1170,8 +1290,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
         manual_order: bool = False,
         related_orders: Sequence[Mapping[str, Any]] | None = None,
         position_id: str | None = None,
-    ) -> RequestData:
-        """Place a standalone, conditional (`Stop`/`StopLimit`/`TrailingStop`), or bracket order."""
+    ) -> tuple[dict[str, Any], str, str]:
         saxo_at, uic, canon = self.resolve_symbol(symbol)
         okey = str(order_type or "Limit").strip().replace("_", "").replace("-", "").upper()
         if okey not in SAXO_PLACEABLE_ORDER_TYPES:
@@ -1245,7 +1364,45 @@ class SaxoRequestData(Feed, RestFeedMixin):
             body["PositionId"] = str(position_id).strip()
         if related_orders:
             body["Orders"] = [dict(leg) for leg in related_orders]
+        return body, ext_ref, canon
 
+    def place_order(
+        self,
+        symbol: str,
+        *,
+        side: str,
+        amount: Decimal | int | str,
+        order_type: str = "Limit",
+        price: Decimal | int | str | None = None,
+        stop_limit_price: Decimal | int | str | None = None,
+        trailing_stop_distance: Decimal | int | str | None = None,
+        trailing_stop_step: Decimal | int | str | None = None,
+        duration_type: str = "GoodTillCancel",
+        expiration_date_time: str | None = None,
+        external_reference: str | None = None,
+        account_key: str | None = None,
+        manual_order: bool = False,
+        related_orders: Sequence[Mapping[str, Any]] | None = None,
+        position_id: str | None = None,
+    ) -> RequestData:
+        """Place a standalone, conditional (`Stop`/`StopLimit`/`TrailingStop`), or bracket order."""
+        body, ext_ref, canon = self._build_place_order_wire_body(
+            symbol,
+            side=side,
+            amount=amount,
+            order_type=order_type,
+            price=price,
+            stop_limit_price=stop_limit_price,
+            trailing_stop_distance=trailing_stop_distance,
+            trailing_stop_step=trailing_stop_step,
+            duration_type=duration_type,
+            expiration_date_time=expiration_date_time,
+            external_reference=external_reference,
+            account_key=account_key,
+            manual_order=manual_order,
+            related_orders=related_orders,
+            position_id=position_id,
+        )
         return self.place_order_payload(
             body,
             client_order_id=ext_ref or None,
@@ -1460,7 +1617,8 @@ class SaxoRequestData(Feed, RestFeedMixin):
         client_key: str | None = None,
         top: int = 100,
     ) -> RequestData:
-        params: dict[str, Any] = {"$top": max(1, int(top))}
+        top_int = _require_int(top, "top", min_value=1)
+        params: dict[str, Any] = {"$top": top_int}
         eff_ck = str(client_key or self.client_key).strip()
         if eff_ck:
             params["ClientKey"] = eff_ck
@@ -1530,6 +1688,18 @@ class SaxoRequestData(Feed, RestFeedMixin):
             path_params={"ClientKey": eff_ck, "OrderId": clean_oid},
             params={"FieldGroups": "DisplayAndFormat,ExchangeInfo"},
             operation_kind="read",
+            normalize_func=lambda d, e: (
+                [
+                    SaxoOrderData(
+                        d,
+                        "",
+                        e.get("asset_type", self.asset_type),
+                        has_been_json_encoded=True,
+                        target_order_id=clean_oid,
+                    ).freeze()
+                ],
+                is_saxo_payload_success(d),
+            ),
         )
 
     def get_order_activities(
@@ -1599,7 +1769,8 @@ class SaxoRequestData(Feed, RestFeedMixin):
         extra_data: Any = None,
         **kwargs: Any,
     ) -> RequestData:
-        del count, extra_data
+        del extra_data
+        _require_int(count, "count", min_value=1)
         _at, _uic, canon = self.resolve_symbol(str(symbol))
         resp = self.get_infoprice(str(symbol), account_key=kwargs.get("account_key"))
         return RequestData(
@@ -1669,19 +1840,12 @@ class SaxoRequestData(Feed, RestFeedMixin):
             raise CapabilityNotSupportedError(
                 "[SAXO] Saxo Bank OpenAPI does not support post_only maker orders"
             )
-        side_raw = str(
-            kwargs.get("side")
-            or (extra_data.get("side") if isinstance(extra_data, Mapping) else "")
-            or order_type
-        ).lower()
-        side = "Sell" if "sell" in side_raw else "Buy"
-        clean_otype = (
-            order_type.split("-", 1)[-1]
-            if "-" in order_type
-            else ("Limit" if side_raw in {"buy", "sell"} and price is not None else order_type)
+        side, clean_otype = _parse_make_order_side_and_type(
+            order_type=order_type,
+            price=price,
+            extra_data=extra_data,
+            kwargs=kwargs,
         )
-        if clean_otype.lower() in {"buy", "sell"}:
-            clean_otype = "Market" if price is None else "Limit"
         return self.place_order(
             str(symbol),
             side=side,
@@ -1749,7 +1913,8 @@ class SaxoRequestData(Feed, RestFeedMixin):
         extra_data: Any = None,
         **kwargs: Any,
     ) -> RequestData:
-        del symbol, count, extra_data
+        del symbol, extra_data
+        _require_int(count, "count", min_value=1)
         return self.get_order_activities(
             account_key=kwargs.get("account_key"),
             client_key=kwargs.get("client_key"),
@@ -1801,4 +1966,519 @@ class SaxoRequestData(Feed, RestFeedMixin):
         return self.get_positions(
             account_key=kwargs.get("account_key"),
             client_key=kwargs.get("client_key"),
+        )
+
+    # ------------------------------------------------------------------
+    # Async Normalized `bt_api_base` Feed Surface (`AsyncHttpEngine`)
+    # ------------------------------------------------------------------
+    async def async_get_tick(
+        self,
+        symbol: Any,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        del extra_data
+        saxo_at, uic, canon = self.resolve_symbol(str(symbol))
+        params: dict[str, Any] = {
+            "Uic": uic,
+            "AssetType": saxo_at,
+            "FieldGroups": DEFAULT_INFOPRICE_FIELD_GROUPS,
+        }
+        if kwargs.get("amount") is not None:
+            params["Amount"] = format_saxo_number(to_decimal(kwargs["amount"], "1"))
+        eff_ak = kwargs.get("account_key") or self.account_key
+        if eff_ak:
+            params["AccountKey"] = eff_ak
+        return await self.async_request(
+            "get_infoprice",
+            params=params,
+            extra_data={"symbol_name": canon},
+            operation_kind="read",
+            normalize_func=lambda d, e: (
+                [
+                    SaxoTickerData(
+                        d,
+                        canon,
+                        e.get("asset_type", self.asset_type),
+                        has_been_json_encoded=True,
+                    ).freeze()
+                ],
+                is_saxo_payload_success(d),
+            ),
+        )
+
+    async def async_get_depth(
+        self,
+        symbol: Any,
+        count: int = 20,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        del extra_data
+        _require_int(count, "count", min_value=1)
+        saxo_at, uic, canon = self.resolve_symbol(str(symbol))
+        params: dict[str, Any] = {
+            "Uic": uic,
+            "AssetType": saxo_at,
+            "FieldGroups": DEFAULT_INFOPRICE_FIELD_GROUPS,
+        }
+        eff_ak = kwargs.get("account_key") or self.account_key
+        if eff_ak:
+            params["AccountKey"] = eff_ak
+        return await self.async_request(
+            "get_infoprice",
+            params=params,
+            extra_data={"symbol_name": canon, "request_type": "get_depth"},
+            operation_kind="read",
+            normalize_func=lambda d, e: (
+                [
+                    SaxoOrderBookData(
+                        d,
+                        canon,
+                        e.get("asset_type", self.asset_type),
+                        has_been_json_encoded=True,
+                    ).freeze()
+                ],
+                is_saxo_payload_success(d),
+            ),
+        )
+
+    async def async_get_kline(
+        self,
+        symbol: Any,
+        period: str,
+        count: int = 100,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        del extra_data
+        count_int = _require_int(count, "count", min_value=1)
+        saxo_at, uic, canon = self.resolve_symbol(str(symbol))
+        horizon = resolve_saxo_chart_horizon(period)
+        params: dict[str, Any] = {
+            "Uic": uic,
+            "AssetType": saxo_at,
+            "Horizon": horizon,
+            "Count": min(count_int, 1200),
+            "FieldGroups": DEFAULT_CHART_FIELD_GROUPS,
+        }
+        if kwargs.get("extended_hours"):
+            params["ExtendedHoursEnabled"] = "true"
+        time_iso = kwargs.get("time_iso")
+        if time_iso is not None and str(time_iso).strip():
+            eff_mode = str(kwargs.get("mode") or "UpTo").strip()
+            if eff_mode not in {"UpTo", "From"}:
+                raise ContractError(f"[SAXO] Chart Mode must be 'UpTo' or 'From', got {eff_mode!r}")
+            params["Mode"] = eff_mode
+            params["Time"] = str(time_iso).strip()
+        eff_ak = kwargs.get("account_key") or self.account_key
+        if eff_ak:
+            params["AccountKey"] = eff_ak
+        return await self.async_request(
+            "get_charts",
+            params=params,
+            extra_data={"symbol_name": canon, "horizon": horizon},
+            operation_kind="read",
+            normalize_func=lambda d, e: (
+                [
+                    SaxoBarData(
+                        sample,
+                        canon,
+                        e.get("asset_type", self.asset_type),
+                        has_been_json_encoded=True,
+                    ).freeze()
+                    for sample in extract_saxo_chart_samples(d)
+                ],
+                is_saxo_payload_success(d),
+            ),
+        )
+
+    async def async_get_exchange_info(self, symbol: Any = None, **kwargs: Any) -> RequestData:
+        if symbol is not None and str(symbol).strip():
+            saxo_at, uic, canon = self.resolve_symbol(str(symbol))
+            eff_ak = kwargs.get("account_key") or self.account_key
+            params = {"AccountKey": eff_ak} if eff_ak else None
+            resp = await self.async_request(
+                "get_instrument_details",
+                path_params={"Uic": uic, "AssetType": saxo_at},
+                params=params,
+                extra_data={"symbol_name": canon},
+                operation_kind="read",
+                normalize_func=lambda d, e: (
+                    [
+                        SaxoSymbolData(
+                            d,
+                            has_been_json_encoded=True,
+                            asset_type=e.get("asset_type", self.asset_type),
+                            target_uic=uic,
+                        ).freeze()
+                    ],
+                    is_saxo_payload_success(d),
+                ),
+            )
+            raw = resp.get_input_data()
+            if isinstance(raw, Mapping) and raw.get("Symbol"):
+                self.register_display_symbol(str(raw["Symbol"]), canon)
+            return resp
+
+        top_int = _require_int(kwargs.get("top", 50), "top", min_value=1)
+        skip_int = _require_int(kwargs.get("skip", 0), "skip", min_value=0)
+        s_params: dict[str, Any] = {
+            "$top": top_int,
+            "$skip": skip_int,
+            "IncludeNonTradable": "true" if kwargs.get("include_non_tradable") else "false",
+        }
+        if kwargs.get("keywords") and str(kwargs["keywords"]).strip():
+            s_params["Keywords"] = str(kwargs["keywords"]).strip()
+        asset_types = kwargs.get("asset_types")
+        if asset_types is not None:
+            if isinstance(asset_types, str):
+                s_params["AssetTypes"] = asset_types
+            else:
+                s_params["AssetTypes"] = ",".join(
+                    normalize_saxo_asset_type(a) for a in asset_types
+                )
+        eff_ak = kwargs.get("account_key") or self.account_key
+        if eff_ak:
+            s_params["AccountKey"] = eff_ak
+        return await self.async_request(
+            "search_instruments",
+            params=s_params,
+            operation_kind="read",
+        )
+
+    async def async_get_balance(
+        self,
+        symbol: Any = None,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        del symbol, extra_data
+        eff_ak = str(kwargs.get("account_key") or self.account_key).strip()
+        eff_ck = str(kwargs.get("client_key") or self.client_key).strip()
+        norm = lambda d, e: (  # noqa: E731
+            [
+                SaxoBalanceData(
+                    d,
+                    asset_type=e.get("asset_type", self.asset_type),
+                    has_been_json_encoded=True,
+                ).freeze()
+            ],
+            is_saxo_payload_success(d),
+        )
+        if eff_ak or eff_ck:
+            params: dict[str, Any] = {}
+            if eff_ak:
+                params["AccountKey"] = eff_ak
+            if eff_ck:
+                params["ClientKey"] = eff_ck
+            return await self.async_request(
+                "get_balances",
+                params=params,
+                operation_kind="read",
+                normalize_func=norm,
+            )
+        return await self.async_request(
+            "get_balances_me",
+            operation_kind="read",
+            normalize_func=norm,
+        )
+
+    async def async_get_account(
+        self,
+        symbol: Any = None,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        del symbol, extra_data
+        eff_ak = str(kwargs.get("account_key") or self.account_key).strip()
+        eff_ck = str(kwargs.get("client_key") or self.client_key).strip()
+        norm = lambda d, e: (  # noqa: E731
+            [
+                SaxoAccountData(
+                    d,
+                    asset_type=e.get("asset_type", self.asset_type),
+                    has_been_json_encoded=True,
+                ).freeze()
+            ],
+            is_saxo_payload_success(d),
+        )
+        if eff_ak or eff_ck:
+            params: dict[str, Any] = {}
+            if eff_ak:
+                params["AccountKey"] = eff_ak
+            if eff_ck:
+                params["ClientKey"] = eff_ck
+            return await self.async_request(
+                "get_balances",
+                params=params,
+                extra_data={"request_type": "get_account"},
+                operation_kind="read",
+                normalize_func=norm,
+            )
+        return await self.async_request(
+            "get_balances_me",
+            extra_data={"request_type": "get_account"},
+            operation_kind="read",
+            normalize_func=norm,
+        )
+
+    async def async_get_position(
+        self,
+        symbol: Any = None,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        del symbol, extra_data
+        eff_ak = str(kwargs.get("account_key") or self.account_key).strip()
+        eff_ck = str(kwargs.get("client_key") or self.client_key).strip()
+        params: dict[str, Any] = {"FieldGroups": DEFAULT_POSITION_FIELD_GROUPS}
+        norm = lambda d, e: (  # noqa: E731
+            [
+                SaxoPositionData(
+                    r,
+                    "",
+                    e.get("asset_type", self.asset_type),
+                    has_been_json_encoded=True,
+                ).freeze()
+                for r in (d.get("Data", []) if isinstance(d, Mapping) else [])
+                if isinstance(r, Mapping)
+            ],
+            is_saxo_payload_success(d),
+        )
+        if eff_ak or eff_ck:
+            if eff_ak:
+                params["AccountKey"] = eff_ak
+            if eff_ck:
+                params["ClientKey"] = eff_ck
+            return await self.async_request(
+                "get_positions",
+                params=params,
+                operation_kind="read",
+                normalize_func=norm,
+            )
+        return await self.async_request(
+            "get_positions_me",
+            params=params,
+            operation_kind="read",
+            normalize_func=norm,
+        )
+
+    async def async_get_open_orders(
+        self,
+        symbol: Any = None,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        del symbol, extra_data
+        eff_ak = str(kwargs.get("account_key") or self.account_key).strip()
+        eff_ck = str(kwargs.get("client_key") or self.client_key).strip()
+        norm = lambda d, e: (  # noqa: E731
+            [
+                SaxoOrderData(
+                    r,
+                    "",
+                    e.get("asset_type", self.asset_type),
+                    has_been_json_encoded=True,
+                ).freeze()
+                for r in (d.get("Data", []) if isinstance(d, Mapping) else [])
+                if isinstance(r, Mapping)
+            ],
+            is_saxo_payload_success(d),
+        )
+        if eff_ak or eff_ck:
+            params: dict[str, Any] = {
+                "FieldGroups": "DisplayAndFormat,ExchangeInfo",
+                "Status": str(kwargs.get("status") or "All"),
+            }
+            if eff_ak:
+                params["AccountKey"] = eff_ak
+            if eff_ck:
+                params["ClientKey"] = eff_ck
+            return await self.async_request(
+                "get_open_orders",
+                params=params,
+                operation_kind="read",
+                normalize_func=norm,
+            )
+        return await self.async_request(
+            "get_open_orders_me",
+            operation_kind="read",
+            normalize_func=norm,
+        )
+
+    async def async_query_order(
+        self,
+        symbol: Any,
+        order_id: Any,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        del symbol, extra_data
+        clean_oid = str(order_id or "").strip()
+        if not clean_oid:
+            raise ContractError("[SAXO] order_id must not be empty")
+        eff_ck = str(kwargs.get("client_key") or self.client_key).strip()
+        if not eff_ck:
+            _ak, eff_ck = await self._async_ensure_account_and_client_keys()
+        if not eff_ck:
+            raise ContractError(
+                "[SAXO] GET /port/v1/orders/{ClientKey}/{OrderId} requires ClientKey"
+            )
+        return await self.async_request(
+            "get_order_by_id",
+            path_params={"ClientKey": eff_ck, "OrderId": clean_oid},
+            params={"FieldGroups": "DisplayAndFormat,ExchangeInfo"},
+            operation_kind="read",
+            normalize_func=lambda d, e: (
+                [
+                    SaxoOrderData(
+                        d,
+                        "",
+                        e.get("asset_type", self.asset_type),
+                        has_been_json_encoded=True,
+                        target_order_id=clean_oid,
+                    ).freeze()
+                ],
+                is_saxo_payload_success(d),
+            ),
+        )
+
+    async def async_get_deals(
+        self,
+        symbol: Any = None,
+        count: int = 100,
+        start_time: Any = None,
+        end_time: Any = None,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        del symbol, extra_data
+        _require_int(count, "count", min_value=1)
+        params: dict[str, Any] = {"Status": str(kwargs.get("status") or "Fill,FinalFill")}
+        eff_ak = str(kwargs.get("account_key") or self.account_key).strip()
+        eff_ck = str(kwargs.get("client_key") or self.client_key).strip()
+        if eff_ak:
+            params["AccountKey"] = eff_ak
+        if eff_ck:
+            params["ClientKey"] = eff_ck
+        if kwargs.get("order_id") and str(kwargs["order_id"]).strip():
+            params["OrderId"] = str(kwargs["order_id"]).strip()
+        if start_time is not None:
+            params["FromDateTime"] = str(start_time).strip()
+        if end_time is not None:
+            params["ToDateTime"] = str(end_time).strip()
+        return await self.async_request(
+            "get_order_activities",
+            params=params,
+            operation_kind="read",
+            normalize_func=lambda d, e: (
+                [
+                    SaxoTradeData(
+                        r,
+                        "",
+                        e.get("asset_type", self.asset_type),
+                        has_been_json_encoded=True,
+                    ).freeze()
+                    for r in (d.get("Data", []) if isinstance(d, Mapping) else [])
+                    if isinstance(r, Mapping)
+                ],
+                is_saxo_payload_success(d),
+            ),
+        )
+
+    async def async_make_order(
+        self,
+        symbol: Any,
+        volume: Any,
+        price: Any = None,
+        order_type: str = "limit",
+        offset: str = "open",
+        post_only: bool = False,
+        client_order_id: str | None = None,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        del offset
+        if post_only:
+            raise CapabilityNotSupportedError(
+                "[SAXO] Saxo Bank OpenAPI does not support post_only maker orders"
+            )
+        side, clean_otype = _parse_make_order_side_and_type(
+            order_type=order_type,
+            price=price,
+            extra_data=extra_data,
+            kwargs=kwargs,
+        )
+        eff_ak = str(kwargs.get("account_key") or self.account_key).strip()
+        if not eff_ak:
+            eff_ak, _ck = await self._async_ensure_account_and_client_keys()
+        body, ext_ref, canon = self._build_place_order_wire_body(
+            str(symbol),
+            side=side,
+            amount=volume,
+            order_type=clean_otype,
+            price=price,
+            stop_limit_price=kwargs.get("stop_limit_price"),
+            trailing_stop_distance=kwargs.get("trailing_stop_distance"),
+            trailing_stop_step=kwargs.get("trailing_stop_step"),
+            duration_type=str(kwargs.get("duration_type") or "GoodTillCancel"),
+            external_reference=client_order_id,
+            account_key=eff_ak or None,
+            manual_order=bool(kwargs.get("manual_order", False)),
+            related_orders=kwargs.get("related_orders"),
+        )
+        return await self.async_request(
+            "place_order",
+            body=body,
+            extra_data={"symbol_name": canon},
+            operation_kind="write",
+            client_order_id=ext_ref or None,
+            normalize_func=lambda d, e: (
+                [
+                    SaxoOrderData(
+                        d,
+                        canon,
+                        e.get("asset_type", self.asset_type),
+                        has_been_json_encoded=True,
+                    ).freeze()
+                ],
+                is_saxo_payload_success(d),
+            ),
+        )
+
+    async def async_cancel_order(
+        self,
+        symbol: Any,
+        order_id: Any,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        del symbol, extra_data
+        joined = ",".join(part.strip() for part in str(order_id or "").split(",") if part.strip())
+        if not joined:
+            raise ContractError("[SAXO] async_cancel_order requires non-empty order_id")
+        eff_ak = str(kwargs.get("account_key") or self.account_key).strip()
+        if not eff_ak:
+            eff_ak, _ck = await self._async_ensure_account_and_client_keys()
+        if not eff_ak:
+            raise ContractError("[SAXO] DELETE /trade/v2/orders/{OrderIds} requires AccountKey")
+        return await self.async_request(
+            "cancel_order",
+            path_params={"OrderIds": joined},
+            params={"AccountKey": eff_ak},
+            operation_kind="write",
+            client_order_id=joined,
+        )
+
+    async def async_cancel_all(
+        self,
+        symbol: Any = None,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        del symbol, extra_data, kwargs
+        raise CapabilityNotSupportedError(
+            "[SAXO] Saxo Bank OpenAPI provides no account-wide blind cancel_all endpoint; "
+            "cancel verified open orders via BtApi.cancel_all_orders() or cancel_order_by_ids()"
         )

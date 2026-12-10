@@ -30,7 +30,7 @@ def extract_saxo_tick_size(row: Mapping[str, Any], *, asset_type: str) -> Decima
     """Resolve authoritative `tick_size` from `TickSize`, `TickSizeScheme`, or `Format.Decimals`."""
     for key in ("TickSize", "TickSizeLimitOrder", "TickSizeStopOrder"):
         raw = row.get(key)
-        if raw not in (None, "", 0, "0"):
+        if not isinstance(raw, bool) and raw not in (None, "", 0, "0"):
             dec = to_decimal(raw, "0")
             if dec > Decimal("0"):
                 return dec
@@ -38,7 +38,7 @@ def extract_saxo_tick_size(row: Mapping[str, Any], *, asset_type: str) -> Decima
     scheme = row.get("TickSizeScheme")
     if isinstance(scheme, Mapping):
         def_tick = scheme.get("DefaultTickSize")
-        if def_tick not in (None, "", 0, "0"):
+        if not isinstance(def_tick, bool) and def_tick not in (None, "", 0, "0"):
             dec = to_decimal(def_tick, "0")
             if dec > Decimal("0"):
                 return dec
@@ -47,7 +47,9 @@ def extract_saxo_tick_size(row: Mapping[str, Any], *, asset_type: str) -> Decima
             ticks = [
                 to_decimal(el.get("TickSize"), "0")
                 for el in elems
-                if isinstance(el, Mapping) and to_decimal(el.get("TickSize"), "0") > Decimal("0")
+                if isinstance(el, Mapping)
+                and not isinstance(el.get("TickSize"), bool)
+                and to_decimal(el.get("TickSize"), "0") > Decimal("0")
             ]
             if ticks:
                 return min(ticks)
@@ -55,7 +57,11 @@ def extract_saxo_tick_size(row: Mapping[str, Any], *, asset_type: str) -> Decima
     fmt = row.get("Format")
     if isinstance(fmt, Mapping):
         decimals_raw = fmt.get("OrderDecimals", fmt.get("Decimals"))
-        if isinstance(decimals_raw, int) and 0 <= decimals_raw <= 10:
+        if (
+            isinstance(decimals_raw, int)
+            and not isinstance(decimals_raw, bool)
+            and 0 <= decimals_raw <= 10
+        ):
             frac = fmt.get("Format")
             extra = 1 if frac == "AllowDecimalPips" else 0
             return Decimal(10) ** Decimal(-(decimals_raw + extra))
@@ -71,7 +77,7 @@ def project_single_saxo_instrument_spec(
     """Project one Saxo `InstrumentDetails` or `InstrumentSummary` dict into `InstrumentSpec`."""
     raw_uic = row.get("Uic") if row.get("Uic") is not None else row.get("Identifier")
     raw_at = row.get("AssetType")
-    if raw_uic is None or raw_at is None:
+    if raw_uic is None or raw_at is None or isinstance(raw_uic, bool):
         return None
     if str(row.get("SummaryType") or "Instrument") == "ContractOptionRoot":
         return None

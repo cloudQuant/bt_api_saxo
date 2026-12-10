@@ -873,4 +873,102 @@ def test_ocr05_borrowed_feed_lifecycle_bounded_bars_cache_and_natural_fill_curso
         remote_feed.disconnect()
 
 
+def test_ocr06_strict_make_order_side_bool_param_rejection_and_async_feed_surface(
+    saxo_router: SaxoMockRouter,
+) -> None:
+    """OCR-06: Reject ambiguous make_order side, bool-as-int params, and verify async_* freeze."""
+    from bt_api_saxo.instrument_rules import (
+        extract_saxo_tick_size,
+        project_single_saxo_instrument_spec,
+    )
+
+    assert (
+        extract_saxo_tick_size({"Format": {"Decimals": True}}, asset_type="Stock")
+        == Decimal("0.01")
+    )
+    assert project_single_saxo_instrument_spec({"Uic": True, "AssetType": "Stock"}) is None
+
+    feed = SaxoRequestDataStock(
+        environment="simulation",
+        access_token="sim_bearer_001",
+        account_key="Ak8mN3pQrStUvWxYz12345==",
+        client_key="Cf4xZ9kLmNpQ2r==",
+        transport=saxo_router.sync_transport,
+        async_transport=saxo_router.async_transport,
+    )
+    try:
+        before_wire = len(saxo_router.requests)
+        # 1. make_order rejects missing/ambiguous/conflicting side fail-closed
+        with pytest.raises(ContractError, match="make_order requires explicit side"):
+            feed.make_order("Stock:211", 10, 240.0, order_type="limit")
+        with pytest.raises(ContractError, match="make_order requires explicit side"):
+            feed.make_order("Stock:211", 10, 240.0, order_type="short-limit")
+        with pytest.raises(ContractError, match="side must be 'buy' or 'sell'"):
+            feed.make_order("Stock:211", 10, 240.0, order_type="limit", side="hold")
+        with pytest.raises(ContractError, match="conflicts with order_type"):
+            feed.make_order("Stock:211", 10, 240.0, order_type="sell-limit", side="buy")
+
+        # 2. bool-as-int rejected across integer parameters
+        bool_true: Any = True
+        with pytest.raises(ContractError, match="must be an integer"):
+            feed.search_instruments("AAPL", top=bool_true)
+        with pytest.raises(ContractError, match="must be an integer"):
+            feed.get_charts("Stock:211", "1h", count=bool_true)
+        with pytest.raises(ContractError, match="must be an integer"):
+            feed.list_instrument_details([bool_true], ["Stock"])
+        with pytest.raises(ContractError, match="at least one AssetType"):
+            feed.list_instrument_details([211], [])
+        with pytest.raises(ContractError, match="must be an integer"):
+            feed.create_infoprice_subscription(
+                ["Stock:211"],
+                context_id="ctx1",
+                reference_id="ref1",
+                refresh_rate_ms=bool_true,
+            )
+        with pytest.raises(ContractError, match="must be an integer"):
+            feed.get_closed_positions(top=bool_true)
+        with pytest.raises(ContractError, match="must be an integer"):
+            feed.get_depth("Stock:211", count=bool_true)
+        assert len(saxo_router.requests) == before_wire
+
+        # Explicit hyphenated side works cleanly
+        sell_resp = feed.make_order("Stock:211", 10, 242.0, order_type="sell-limit")
+        assert sell_resp.get_status() is True
+
+        # 3. Async convenience methods return frozen normalized containers via AsyncHttpEngine
+        async def _exercise_async() -> None:
+            tk = await feed.async_get_tick("Stock:211")
+            dp = await feed.async_get_depth("Stock:211", count=5)
+            kl = await feed.async_get_kline("Stock:211", "1h", count=5)
+            ei = await feed.async_get_exchange_info("Stock:211")
+            bl = await feed.async_get_balance()
+            ac = await feed.async_get_account()
+            ps = await feed.async_get_position()
+            oo = await feed.async_get_open_orders()
+            dl = await feed.async_get_deals(count=10)
+            mo = await feed.async_make_order(
+                "Stock:211",
+                12,
+                241.0,
+                order_type="buy-limit",
+                client_order_id="async-coid-1",
+            )
+            mo_data = mo.get_data()
+            assert mo_data and mo_data[0]._frozen is True
+            created_oid = mo_data[0].get_order_id()
+            qo = await feed.async_query_order("Stock:211", created_oid)
+            co = await feed.async_cancel_order("Stock:211", created_oid)
+            assert co.get_input_data()["Orders"][0]["OrderId"] == created_oid
+
+            for r in (tk, dp, kl, ei, bl, ac, ps, oo, dl, qo):
+                items = r.get_data()
+                assert items, f"Expected non-empty normalized data for {r.get_extra_data()}"
+                assert all(getattr(item, "_frozen", False) is True for item in items)
+
+        asyncio.run(_exercise_async())
+    finally:
+        asyncio.run(feed.aclose())
+
+
+
 
