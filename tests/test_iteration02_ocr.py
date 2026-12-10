@@ -1067,6 +1067,92 @@ def test_ocr07_to_decimal_dos_guard_cross_symbol_container_isolation_and_bar_clo
         feed.disconnect()
 
 
+def test_ocr08_ws_frame_uint64_bounds_subscribe_rollback_and_quote_state_reset_purge() -> None:
+    """OCR-08: Enforce WS frame uint64/ASCII checks, subscribe rollback, and reset state purge."""
+    from bt_api_saxo.websocket import CONTROL_REF_RESET_SUBSCRIPTIONS
+
+    # 1. encode_saxo_ws_frame rejects bool, >uint64, >uint16, non-ASCII, and control chars
+    bool_id: Any = True
+    with pytest.raises(ContractError, match="uint64"):
+        encode_saxo_ws_frame(message_id=bool_id, reference_id="ref_1", payload={})
+    with pytest.raises(ContractError, match="uint64"):
+        encode_saxo_ws_frame(message_id=1 << 64, reference_id="ref_1", payload={})
+    with pytest.raises(ContractError, match="uint16"):
+        encode_saxo_ws_frame(message_id=1, reference_id="ref_1", payload={}, reserved=70000)
+    with pytest.raises(ContractError, match="ASCII"):
+        encode_saxo_ws_frame(message_id=1, reference_id="ref_中文", payload={})
+    with pytest.raises(ContractError, match="illegal characters"):
+        encode_saxo_ws_frame(message_id=1, reference_id="ref_1\r\n", payload={})
+
+    # 2. subscribe() rolls back uncommitted topic/ref mapping if subscription_sender fails
+    attempts = 0
+    dispatched: list[tuple[str, str]] = []
+
+    def _flaky_sender(topic: str, ref_id: str) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("Transient REST subscription POST failure")
+        dispatched.append((topic, ref_id))
+
+    ws = SaxoMarketStream(
+        route="SAXO___STK",
+        account_id="saxo-sim",
+        subscription_sender=_flaky_sender,
+    )
+    ws.start()
+    try:
+        with pytest.raises(RuntimeError, match="Transient REST subscription POST failure"):
+            ws.subscribe(["quote:Stock:211"])
+        assert ws.reference_id_for_topic("quote:Stock:211") is None
+
+        # Retry succeeds and actually dispatches to sender instead of silently skipping!
+        accepted = ws.subscribe(["quote:Stock:211"])
+        assert accepted == ("quote:Stock:211",)
+        ref = ws.reference_id_for_topic("quote:Stock:211")
+        assert ref is not None
+        assert dispatched == [("quote:Stock:211", ref)]
+
+        # 3. _resetsubscriptions purges cached delta state and _quote_state_by_ref is bounded
+        f1 = encode_saxo_ws_frame(
+            message_id=10,
+            reference_id=ref,
+            payload={"Quote": {"Bid": 240.0, "Ask": 240.2}},
+        )
+        ws.ingest_binary_message(f1)
+        assert ref in ws._quote_state_by_ref
+
+        reset_frame = encode_saxo_ws_frame(
+            message_id=11,
+            reference_id=CONTROL_REF_RESET_SUBSCRIPTIONS,
+            payload=[{"TargetReferenceIds": [ref]}],
+        )
+        ws.ingest_binary_message(reset_frame)
+        assert ref not in ws._quote_state_by_ref
+
+        # Post-reset partial frame with only Bid does NOT inherit stale pre-reset Ask=240.2!
+        f2 = encode_saxo_ws_frame(
+            message_id=12,
+            reference_id=ref,
+            payload={"Quote": {"Bid": 241.0}},
+        )
+        ws.ingest_binary_message(f2)
+        events = ws.poll_events().events
+        latest_tk = events[-1].payload
+        assert isinstance(latest_tk, TickerSnapshot)
+        assert latest_tk.bid_price == Decimal("241.0")
+        assert latest_tk.ask_price is None
+
+        # LRU bound on _quote_state_by_ref (1024 entries max)
+        for idx in range(1100):
+            ws._merge_quote_delta_locked(f"ref_bulk_{idx}", {"Quote": {"Bid": 100 + idx}})
+        assert len(ws._quote_state_by_ref) == 1024
+        assert "ref_bulk_0" not in ws._quote_state_by_ref
+    finally:
+        ws.stop()
+
+
+
 
 
 

@@ -152,9 +152,31 @@ def encode_saxo_ws_frame(
     reserved: int = 0,
 ) -> bytes:
     """Encode a Saxo OpenAPI binary WebSocket frame (for testing and mock stream servers)."""
-    if message_id < 0:
-        raise ContractError("[SAXO] WebSocket message_id must be >= 0")
-    ref_bytes = reference_id.encode("ascii")
+    if (
+        isinstance(message_id, bool)
+        or not isinstance(message_id, int)
+        or not (0 <= message_id <= 0xFFFFFFFFFFFFFFFF)
+    ):
+        raise ContractError("[SAXO] WebSocket message_id must be a uint64 integer (0..2^64-1)")
+    if (
+        isinstance(reserved, bool)
+        or not isinstance(reserved, int)
+        or not (0 <= reserved <= 0xFFFF)
+    ):
+        raise ContractError("[SAXO] WebSocket reserved field must be a uint16 integer (0..65535)")
+    if isinstance(payload_format, bool) or payload_format not in {
+        PAYLOAD_FORMAT_JSON,
+        PAYLOAD_FORMAT_PROTOBUF,
+    }:
+        raise ContractError(f"[SAXO] Unsupported WebSocket payload_format={payload_format!r}")
+    if not isinstance(reference_id, str) or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in reference_id
+    ):
+        raise ContractError("[SAXO] WebSocket reference_id contains illegal characters")
+    try:
+        ref_bytes = reference_id.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ContractError("[SAXO] WebSocket reference_id must be ASCII") from exc
     if not (1 <= len(ref_bytes) <= 255):
         raise ContractError("[SAXO] WebSocket reference_id length must be 1..255 ASCII bytes")
     if payload_format == PAYLOAD_FORMAT_JSON:
@@ -168,6 +190,8 @@ def encode_saxo_ws_frame(
         body_bytes = payload
     else:
         raise ContractError("[SAXO] Protobuf payload_format=1 requires raw bytes")
+    if len(body_bytes) > 0xFFFFFFFF:
+        raise ContractError("[SAXO] WebSocket frame payload exceeds uint32 maximum")
 
     header = struct.pack("<QHB", message_id, reserved, len(ref_bytes))
     meta = struct.pack("<BI", payload_format, len(body_bytes))
@@ -287,11 +311,13 @@ class SaxoMarketStream(MarketStreamPort):
         self._last_message_id: int | None = None
         self._last_heartbeat_monotonic: float = 0.0
         self._events: deque[StreamEventEnvelope] = deque()
+        self._ref_seq: int = 0
         self._topic_by_ref: dict[str, str] = {}
         self._ref_by_topic: dict[str, str] = {}
         self._disabled_refs: set[str] = set()
         self._pending_reset_refs: set[str] = set()
-        self._quote_state_by_ref: dict[str, dict[str, Any]] = {}
+        self._quote_state_by_ref: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._max_tracked_quote_refs: int = 1024
         self._ws_raw_orders_by_id: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._ws_orders_by_id: OrderedDict[str, OrderSnapshot] = OrderedDict()
         self._max_tracked_ws_orders: int = 4096
@@ -430,19 +456,29 @@ class SaxoMarketStream(MarketStreamPort):
         with self._lock:
             if not self._running:
                 raise ContractError("[SAXO] Cannot subscribe before SaxoMarketStream.start()")
-            for raw_topic in topics:
-                topic = self._normalize_topic(raw_topic)
+            normalized_topics = [self._normalize_topic(raw_topic) for raw_topic in topics]
+            for topic in normalized_topics:
                 ref_id = self._ref_by_topic.get(topic)
                 if ref_id is None:
-                    ref_id = f"ref_{len(self._ref_by_topic) + 1:04d}"
+                    self._ref_seq += 1
+                    ref_id = f"ref_{self._ref_seq:04d}"
                     self._ref_by_topic[topic] = ref_id
                     self._topic_by_ref[ref_id] = topic
                     to_dispatch.append((topic, ref_id))
                 accepted.append(topic)
 
         if self._subscription_sender is not None:
-            for topic, ref_id in to_dispatch:
-                self._subscription_sender(topic, ref_id)
+            for idx, (topic, ref_id) in enumerate(to_dispatch):
+                try:
+                    self._subscription_sender(topic, ref_id)
+                except BaseException:
+                    with self._lock:
+                        for rb_topic, rb_ref in to_dispatch[idx:]:
+                            if self._ref_by_topic.get(rb_topic) == rb_ref:
+                                self._ref_by_topic.pop(rb_topic, None)
+                            if self._topic_by_ref.get(rb_ref) == rb_topic:
+                                self._topic_by_ref.pop(rb_ref, None)
+                    raise
         return tuple(accepted)
 
     def reference_id_for_topic(self, topic: str) -> str | None:
@@ -532,7 +568,9 @@ class SaxoMarketStream(MarketStreamPort):
                                 and hb.get("Reason") == "SubscriptionPermanentlyDisabled"
                                 and hb.get("OriginatingReferenceId")
                             ):
-                                self._disabled_refs.add(str(hb["OriginatingReferenceId"]))
+                                dis_ref = str(hb["OriginatingReferenceId"])
+                                self._disabled_refs.add(dis_ref)
+                                self._quote_state_by_ref.pop(dis_ref, None)
             return
 
         if ref == CONTROL_REF_DISCONNECT:
@@ -565,6 +603,8 @@ class SaxoMarketStream(MarketStreamPort):
             if not targets:
                 targets = list(self._topic_by_ref.keys())
             self._pending_reset_refs.update(targets)
+            for t_ref in targets:
+                self._quote_state_by_ref.pop(t_ref, None)
             if any(
                 self._topic_by_ref.get(t) in {"orders", "positions", "balances"} for t in targets
             ):
@@ -784,6 +824,9 @@ class SaxoMarketStream(MarketStreamPort):
         prev_state = self._quote_state_by_ref.get(ref, {})
         merged = _deep_merge_dicts(prev_state, delta)
         self._quote_state_by_ref[ref] = merged
+        self._quote_state_by_ref.move_to_end(ref)
+        while len(self._quote_state_by_ref) > self._max_tracked_quote_refs:
+            self._quote_state_by_ref.popitem(last=False)
         return _deep_merge_dicts(merged, {})
 
     def _project_ws_order(self, row: Mapping[str, Any]) -> OrderSnapshot | None:
