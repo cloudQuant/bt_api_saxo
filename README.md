@@ -4,7 +4,7 @@ Saxo Bank OpenAPI L1 provider for `bt_api` (`bt_api_base >= 1.0.0, < 2.0.0`, Pyt
 
 ## Highlights
 
-- **Single `bt_api.providers` Entry Point**: Exposes `saxo = "bt_api_saxo.manifest:build_manifest"` with routes `SAXO___STK` (`Stock`, `Etf`, `CfdOnStock`, `StockOption`, etc.) and `SAXO___FX` (`FxSpot`, `FxForwards`, `CryptoFx`).
+- **Single `bt_api.providers` Entry Point**: Exposes `saxo = "bt_api_saxo.manifest:build_manifest"` with routes `SAXO___STK` (`Stock`, `Etf`, `CfdOnStock`, `StockOption`, etc.) and `SAXO___FX` (`FxSpot`, `FxForwards`, `FxSwap`, `FxVanillaOption`, `FxBinaryOption`).
 - **Strict Simulation vs Live Environment Separation**:
   - `simulation` (`SIM`): REST `/sim/openapi`, OAuth `sim` auth server, and Feb-2025 upgraded binary WebSocket streaming (`/sim/oapi/streaming/ws/connect`).
   - `live` (`LIVE`): REST `/openapi`, OAuth `live` auth server, and upgraded binary WebSocket streaming (`/oapi/streaming/ws/connect`), guarded by `options["allow_production_write"] = "true"`.

@@ -3,7 +3,7 @@
 Grounded 1-to-1 in official Saxo Bank OpenAPI documentation (`https://www.developer.saxo/openapi/`):
 - Declared routes:
   - `SAXO___STK`: Equities, ETFs, Stock CFDs, Index CFDs, Stock Options (`AssetType:Uic`)
-  - `SAXO___FX`: FX Spot, FX Forwards, CryptoFX (`FxSpot:Uic`, `FxForwards:Uic`)
+  - `SAXO___FX`: FX Spot, FX Forwards, FX Swaps, FX Options (`FxSpot:Uic`, `FxForwards:Uic`)
 - Declared capabilities (backed by verified official Saxo OpenAPI REST & binary WS endpoints):
   - `market_stream`: Official binary WebSocket streaming (`/sim/oapi/streaming/ws/connect` &
     `/oapi/streaming/ws/connect` + `/trade/v1/infoprices/subscriptions` & `/prices/subscriptions`)

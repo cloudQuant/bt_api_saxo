@@ -255,7 +255,7 @@ class SaxoExchangeDataStock(SaxoExchangeData):
 
 
 class SaxoExchangeDataFx(SaxoExchangeData):
-    """Saxo OpenAPI FX Spot/Forwards/CryptoFX exchange configuration (`SAXO___FX`)."""
+    """Saxo OpenAPI FX Spot/Forwards/Swap/Options exchange configuration (`SAXO___FX`)."""
 
     def __init__(
         self,

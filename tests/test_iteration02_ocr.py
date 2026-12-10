@@ -1152,6 +1152,86 @@ def test_ocr08_ws_frame_uint64_bounds_subscribe_rollback_and_quote_state_reset_p
         ws.stop()
 
 
+def test_ocr09_ci_workflow_hardening_fx_asset_doc_alignment_and_all_golden_fixtures() -> None:
+    """OCR-09: Verify hardened release workflow, FX asset doc alignment, and 15/15 golden JSONs."""
+    from pathlib import Path
+
+    from bt_api_base.containers.orders.order import OrderStatus
+    from bt_api_base.contracts.models import OrderLifecycleStatus
+
+    from bt_api_saxo.containers import SaxoOrderData
+    from bt_api_saxo.direct_write_provider import project_saxo_order_snapshot
+    from bt_api_saxo.symbol_codec import SaxoSymbolCodec
+    from tests.conftest import GOLDEN_DIR, load_golden
+
+    repo_root = Path(__file__).resolve().parent.parent
+
+    # 1. Verify release.yml supply-chain & least-privilege invariants
+    workflow_txt = (repo_root / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "persist-credentials: false" in workflow_txt
+    assert "pytest -W error::ResourceWarning tests/" in workflow_txt
+    assert "PYPI_API_TOKEN" not in workflow_txt
+
+    # 2. Verify non-existent CryptoFx is purged from README and source docstrings
+    readme_txt = (repo_root / "README.md").read_text(encoding="utf-8")
+    assert "CryptoFx" not in readme_txt
+    for py_file in (repo_root / "src" / "bt_api_saxo").rglob("*.py"):
+        assert "CryptoFx" not in py_file.read_text(encoding="utf-8"), f"Stale CryptoFx in {py_file}"
+
+    # 3. Exercise place_order_ack.json and place_bracket_and_oco_ack.json + all 16 golden fixtures
+    all_goldens = sorted(p.name for p in GOLDEN_DIR.glob("*.json"))
+    assert len(all_goldens) == 16
+    for g_name in all_goldens:
+        loaded = load_golden(g_name)
+        assert isinstance(loaded, dict) and loaded
+
+    codec = SaxoSymbolCodec("STK")
+    single_ack = load_golden("place_order_ack.json")
+    single_ord = SaxoOrderData(single_ack, "Stock:211", has_been_json_encoded=True).freeze()
+    assert single_ord.get_order_id() == "5008901"
+    assert single_ord.get_client_order_id() == "coid-aapl-001"
+    assert single_ord.get_order_status() == OrderStatus.SUBMITTED
+
+    single_snap = project_saxo_order_snapshot(
+        single_ack,
+        route="SAXO___STK",
+        account_id="saxo-sim",
+        codec=codec,
+        symbol_fallback="Stock:211",
+        is_place_ack=True,
+    )
+    assert single_snap.order_id == "5008901"
+    assert single_snap.status == OrderLifecycleStatus.SUBMITTED
+    assert single_snap.filled_quantity == Decimal("0")
+
+    combo_ack = load_golden("place_bracket_and_oco_ack.json")
+    bracket_snap = project_saxo_order_snapshot(
+        combo_ack["bracket_ack"],
+        route="SAXO___STK",
+        account_id="saxo-sim",
+        codec=codec,
+        symbol_fallback="Stock:211",
+        is_place_ack=True,
+    )
+    assert bracket_snap.order_id == "5008910"
+    assert bracket_snap.venue_extensions["related_order_ids"] == ("5008911", "5008912")
+
+    oco_snap = project_saxo_order_snapshot(
+        combo_ack["oco_ack"],
+        route="SAXO___STK",
+        account_id="saxo-sim",
+        codec=codec,
+        symbol_fallback="Stock:211",
+        is_place_ack=True,
+    )
+    assert oco_snap.order_id == "5008920"
+    assert oco_snap.client_order_id == "coid-oco-tp"
+    assert oco_snap.venue_extensions["related_order_ids"] == ("5008920", "5008921")
+
+
+
 
 
 

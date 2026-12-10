@@ -6,7 +6,7 @@ Grounded in official Saxo Charts v3 specification:
   1. Direct trade-price OHLCV (`Open`, `High`, `Low`, `Close`, `Volume`/`Interest`) for Stocks,
      ETFs, CFDs, and Futures.
   2. Dual Bid/Ask OHLC (`OpenBid`/`OpenAsk`, `HighBid`/`HighAsk`, `LowBid`/`LowAsk`,
-     `CloseBid`/`CloseAsk`) for FX instruments (`FxSpot`, `FxForwards`, `CryptoFx`), computing exact
+     `CloseBid`/`CloseAsk`) for FX instruments (`FxSpot`, `FxForwards`, `FxSwap`), computing exact
      `Decimal` midpoints `(Bid + Ask) / 2` (or `Bid` when `Ask` is absent).
 """
 

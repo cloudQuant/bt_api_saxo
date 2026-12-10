@@ -1,4 +1,4 @@
-"""Saxo Bank OpenAPI FX Spot, Forwards & CryptoFX REST feed (`SAXO___FX`)."""
+"""Saxo Bank OpenAPI FX Spot, Forwards, Swap & FX Options REST feed (`SAXO___FX`)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ __all__ = ["SaxoRequestDataFx"]
 
 
 class SaxoRequestDataFx(SaxoRequestData):
-    """REST feed bound to `SAXO___FX` (`FxSpot`, `FxForwards`, `FxSwap`, `CryptoFx`)."""
+    """REST feed bound to `SAXO___FX` (`FxSpot`, `FxForwards`, `FxSwap`, `FxVanillaOption`)."""
 
     def __init__(self, data_queue: Any = None, **kwargs: Any) -> None:
         normalized = dict(kwargs)
