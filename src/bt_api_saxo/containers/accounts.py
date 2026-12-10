@@ -70,6 +70,12 @@ class SaxoBalanceData(BalanceData):
         self.has_been_init_data = True
         return self
 
+    def get_currency(self) -> str:
+        return str(self.symbol_name or "")
+
+    def get_cash_balance(self) -> float | None:
+        return self.cash_balance
+
     def get_all_data(self) -> dict[str, Any]:
         data = dict(super().get_all_data())
         data["cash_balance"] = self.cash_balance
@@ -150,6 +156,9 @@ class SaxoAccountData(AccountData):
 
     def get_symbol_name(self) -> str | None:
         return self.symbol_name
+
+    def get_currency(self) -> str:
+        return str(self.symbol_name or "")
 
     def get_asset_type(self) -> str:
         return str(self.asset_type or "STK")

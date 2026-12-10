@@ -1,0 +1,78 @@
+{
+  "AssetType": "FxSpot",
+  "DisplayAndFormat": {
+    "Currency": "USD",
+    "Decimals": 4,
+    "Description": "Euro/US Dollar",
+    "Format": "AllowDecimalPips",
+    "OrderDecimals": 4,
+    "Symbol": "EURUSD"
+  },
+  "InstrumentPriceDetails": {
+    "IsMarketOpen": true,
+    "ValueDate": "2026-12-11T00:00:00Z"
+  },
+  "LastUpdated": "2026-12-09T15:30:15.102000Z",
+  "MarketDepth": {
+    "Ask": [
+      1.05456,
+      1.05458,
+      1.05462
+    ],
+    "AskOrders": [
+      0,
+      0,
+      0
+    ],
+    "AskSize": [
+      1000000.0,
+      3000000.0,
+      5000000.0
+    ],
+    "Bid": [
+      1.05448,
+      1.05445,
+      1.05441
+    ],
+    "BidOrders": [
+      0,
+      0,
+      0
+    ],
+    "BidSize": [
+      1000000.0,
+      3000000.0,
+      5000000.0
+    ],
+    "NoOfBids": 3,
+    "NoOfOffers": 3,
+    "UsingOrders": false
+  },
+  "PriceInfo": {
+    "High": 1.0582,
+    "Low": 1.0519,
+    "NetChange": -0.0012,
+    "PercentChange": -0.11
+  },
+  "PriceInfoDetails": {
+    "AskSize": 1000000.0,
+    "BidSize": 1000000.0,
+    "LastClose": 1.05572,
+    "LastTraded": 0.0,
+    "LastTradedSize": 0.0,
+    "Open": 1.0556,
+    "Volume": 0.0
+  },
+  "Quote": {
+    "Amount": 100000,
+    "Ask": 1.05456,
+    "Bid": 1.05448,
+    "DelayedByMinutes": 0,
+    "ErrorCode": "None",
+    "MarketState": "Open",
+    "Mid": 1.05452,
+    "PriceTypeAsk": "Tradable",
+    "PriceTypeBid": "Tradable"
+  },
+  "Uic": 21
+}

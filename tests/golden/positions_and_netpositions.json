@@ -1,0 +1,128 @@
+{
+  "positions": {
+    "Data": [
+      {
+        "DisplayAndFormat": {
+          "Currency": "USD",
+          "Decimals": 2,
+          "Description": "Apple Inc.",
+          "Format": "Normal",
+          "Symbol": "AAPL:xnas"
+        },
+        "NetPositionId": "AAPL:xnas__Stock",
+        "PositionBase": {
+          "AccountId": "SIM-USD-001",
+          "AccountKey": "Ak8mN3pQrStUvWxYz12345==",
+          "Amount": 100.0,
+          "AssetType": "Stock",
+          "CanBeClosed": true,
+          "ClientId": "9901234",
+          "CloseConversionRateSettled": false,
+          "CorrelationKey": "corr-001",
+          "ExecutionTimeOpen": "2026-12-08T14:35:10.000000Z",
+          "IsForceOpen": false,
+          "IsMarketOpen": true,
+          "LockedByBackOffice": false,
+          "OpenPrice": 238.32,
+          "OpenPriceIncludingCosts": 238.35,
+          "RelatedOpenOrders": [],
+          "SourceOrderId": "5008100",
+          "SpotDate": "2026-12-10T00:00:00Z",
+          "Status": "Open",
+          "Uic": 211,
+          "ValueDate": "2026-12-10T00:00:00Z"
+        },
+        "PositionId": "6001201",
+        "PositionView": {
+          "Ask": 242.55,
+          "Bid": 242.5,
+          "CalculationReliability": "Ok",
+          "ConversionRateCurrent": 1.0,
+          "ConversionRateOpen": 1.0,
+          "CurrentPrice": 242.52,
+          "CurrentPriceDelayMinutes": 0,
+          "CurrentPriceType": "Tradable",
+          "Exposure": 24252.0,
+          "ExposureCurrency": "USD",
+          "ExposureInBaseCurrency": 24252.0,
+          "InstrumentPriceDayPercentChange": 0.73,
+          "MarketState": "Open",
+          "MarketValue": 24252.0,
+          "MarketValueInBaseCurrency": 24252.0,
+          "ProfitLossOnTrade": 420.0,
+          "ProfitLossOnTradeInBaseCurrency": 420.0,
+          "TradeCostsTotal": -3.0,
+          "TradeCostsTotalInBaseCurrency": -3.0
+        }
+      },
+      {
+        "DisplayAndFormat": {
+          "Currency": "USD",
+          "Decimals": 4,
+          "Description": "Euro/US Dollar",
+          "Format": "AllowDecimalPips",
+          "Symbol": "EURUSD"
+        },
+        "NetPositionId": "EURUSD__FxSpot",
+        "PositionBase": {
+          "AccountId": "SIM-USD-001",
+          "AccountKey": "Ak8mN3pQrStUvWxYz12345==",
+          "Amount": -50000.0,
+          "AssetType": "FxSpot",
+          "CanBeClosed": true,
+          "ClientId": "9901234",
+          "ExecutionTimeOpen": "2026-12-09T09:00:00.000000Z",
+          "IsMarketOpen": true,
+          "OpenPrice": 1.05456,
+          "SourceOrderId": "5008200",
+          "Status": "Open",
+          "Uic": 21,
+          "ValueDate": "2026-12-11T00:00:00Z"
+        },
+        "PositionId": "6001202",
+        "PositionView": {
+          "Ask": 1.05456,
+          "Bid": 1.05448,
+          "CalculationReliability": "Ok",
+          "CurrentPrice": 1.054555,
+          "Exposure": -50000.0,
+          "ExposureCurrency": "EUR",
+          "ProfitLossOnTrade": 0.25,
+          "ProfitLossOnTradeInBaseCurrency": 0.25
+        }
+      }
+    ]
+  },
+  "netpositions": {
+    "Data": [
+      {
+        "NetPositionBase": {
+          "AccountId": "SIM-USD-001",
+          "Amount": 100.0,
+          "AssetType": "Stock",
+          "CanBeClosed": true,
+          "HasForceOpenPositions": false,
+          "IsMarketOpen": true,
+          "NumberOfRelatedOrders": 0,
+          "OpenOrdersCount": 0,
+          "PositionsAccount": "SIM-USD-001",
+          "SinglePositionStatus": "Open",
+          "Uic": 211
+        },
+        "NetPositionId": "AAPL:xnas__Stock",
+        "NetPositionView": {
+          "Ask": 242.55,
+          "AverageOpenPrice": 238.32,
+          "AverageOpenPriceIncludingCosts": 238.35,
+          "Bid": 242.5,
+          "CalculationReliability": "Ok",
+          "CurrentPrice": 242.52,
+          "PositionCount": 1,
+          "PositionsNotClosedCount": 1,
+          "ProfitLossOnTrade": 420.0,
+          "Status": "SinglePosition"
+        }
+      }
+    ]
+  }
+}

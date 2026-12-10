@@ -1,0 +1,33 @@
+{
+  "Data": [
+    {
+      "AssetType": "Stock",
+      "CurrencyCode": "USD",
+      "Description": "Apple Inc.",
+      "ExchangeId": "NASDAQ",
+      "GroupId": 211,
+      "Identifier": 211,
+      "IssuerCountry": "US",
+      "PrimaryListing": 211,
+      "SummaryType": "Instrument",
+      "Symbol": "AAPL:xnas",
+      "TradableAs": [
+        "Stock",
+        "CfdOnStock"
+      ]
+    },
+    {
+      "AssetType": "FxSpot",
+      "CurrencyCode": "USD",
+      "Description": "Euro/US Dollar",
+      "GroupId": 21,
+      "Identifier": 21,
+      "SummaryType": "Instrument",
+      "Symbol": "EURUSD",
+      "TradableAs": [
+        "FxSpot",
+        "FxForwards"
+      ]
+    }
+  ]
+}

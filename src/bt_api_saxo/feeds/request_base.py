@@ -837,7 +837,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
         eff_ak = account_key or self.account_key
         params = {"AccountKey": eff_ak} if eff_ak else None
 
-        def _norm(data: Any, extra: dict[str, Any]) -> tuple[list[SaxoSymbolData], bool]:
+        def _norm(data: Any, extra: dict[str, Any]) -> tuple[list[Any], bool]:
             return (
                 [
                     SaxoSymbolData(
@@ -845,7 +845,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
                         has_been_json_encoded=True,
                         asset_type=extra.get("asset_type", self.asset_type),
                         target_uic=uic,
-                    )
+                    ).freeze()
                 ],
                 is_saxo_payload_success(data),
             )
@@ -904,7 +904,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
         if eff_ak:
             params["AccountKey"] = eff_ak
 
-        def _norm(data: Any, extra: dict[str, Any]) -> tuple[list[SaxoTickerData], bool]:
+        def _norm(data: Any, extra: dict[str, Any]) -> tuple[list[Any], bool]:
             return (
                 [
                     SaxoTickerData(
@@ -912,7 +912,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
                         canon,
                         extra.get("asset_type", self.asset_type),
                         has_been_json_encoded=True,
-                    )
+                    ).freeze()
                 ],
                 is_saxo_payload_success(data),
             )
@@ -1072,7 +1072,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
         if eff_ak:
             params["AccountKey"] = eff_ak
 
-        def _norm(data: Any, extra: dict[str, Any]) -> tuple[list[SaxoBarData], bool]:
+        def _norm(data: Any, extra: dict[str, Any]) -> tuple[list[Any], bool]:
             samples = extract_saxo_chart_samples(data)
             return (
                 [
@@ -1081,7 +1081,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
                         canon,
                         extra.get("asset_type", self.asset_type),
                         has_been_json_encoded=True,
-                    )
+                    ).freeze()
                     for sample in samples
                 ],
                 is_saxo_payload_success(data),
@@ -1111,7 +1111,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
     ) -> RequestData:
         """Submit a pre-built official `POST /trade/v2/orders` payload (single-attempt write)."""
 
-        def _norm(data: Any, extra: dict[str, Any]) -> tuple[list[SaxoOrderData], bool]:
+        def _norm(data: Any, extra: dict[str, Any]) -> tuple[list[Any], bool]:
             return (
                 [
                     SaxoOrderData(
@@ -1119,7 +1119,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
                         symbol_name or str(extra.get("symbol_name") or ""),
                         extra.get("asset_type", self.asset_type),
                         has_been_json_encoded=True,
-                    )
+                    ).freeze()
                 ],
                 is_saxo_payload_success(data),
             )
@@ -1348,14 +1348,14 @@ class SaxoRequestData(Feed, RestFeedMixin):
         eff_ak = str(account_key or self.account_key).strip()
         eff_ck = str(client_key or self.client_key).strip()
 
-        def _norm(data: Any, extra: dict[str, Any]) -> tuple[list[SaxoBalanceData], bool]:
+        def _norm(data: Any, extra: dict[str, Any]) -> tuple[list[Any], bool]:
             return (
                 [
                     SaxoBalanceData(
                         data,
                         asset_type=extra.get("asset_type", self.asset_type),
                         has_been_json_encoded=True,
-                    )
+                    ).freeze()
                 ],
                 is_saxo_payload_success(data),
             )
@@ -1384,7 +1384,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
         eff_ck = str(client_key or self.client_key).strip()
         params: dict[str, Any] = {"FieldGroups": DEFAULT_POSITION_FIELD_GROUPS}
 
-        def _norm(data: Any, extra: dict[str, Any]) -> tuple[list[SaxoPositionData], bool]:
+        def _norm(data: Any, extra: dict[str, Any]) -> tuple[list[Any], bool]:
             rows = data.get("Data", []) if isinstance(data, Mapping) else []
             return (
                 [
@@ -1393,7 +1393,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
                         "",
                         extra.get("asset_type", self.asset_type),
                         has_been_json_encoded=True,
-                    )
+                    ).freeze()
                     for r in rows
                     if isinstance(r, Mapping)
                 ],
@@ -1457,7 +1457,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
         eff_ak = str(account_key or self.account_key).strip()
         eff_ck = str(client_key or self.client_key).strip()
 
-        def _norm(data: Any, extra: dict[str, Any]) -> tuple[list[SaxoOrderData], bool]:
+        def _norm(data: Any, extra: dict[str, Any]) -> tuple[list[Any], bool]:
             rows = data.get("Data", []) if isinstance(data, Mapping) else []
             return (
                 [
@@ -1466,7 +1466,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
                         "",
                         extra.get("asset_type", self.asset_type),
                         has_been_json_encoded=True,
-                    )
+                    ).freeze()
                     for r in rows
                     if isinstance(r, Mapping)
                 ],
@@ -1539,7 +1539,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
         if to_date_time and to_date_time.strip():
             params["ToDateTime"] = to_date_time.strip()
 
-        def _norm(data: Any, extra: dict[str, Any]) -> tuple[list[SaxoTradeData], bool]:
+        def _norm(data: Any, extra: dict[str, Any]) -> tuple[list[Any], bool]:
             rows = data.get("Data", []) if isinstance(data, Mapping) else []
             return (
                 [
@@ -1548,7 +1548,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
                         "",
                         extra.get("asset_type", self.asset_type),
                         has_been_json_encoded=True,
-                    )
+                    ).freeze()
                     for r in rows
                     if isinstance(r, Mapping)
                 ],
@@ -1599,7 +1599,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
                         canon,
                         e.get("asset_type", self.asset_type),
                         has_been_json_encoded=True,
-                    )
+                    ).freeze()
                 ],
                 is_saxo_payload_success(d),
             ),
@@ -1766,7 +1766,7 @@ class SaxoRequestData(Feed, RestFeedMixin):
                         d,
                         asset_type=e.get("asset_type", self.asset_type),
                         has_been_json_encoded=True,
-                    )
+                    ).freeze()
                 ],
                 is_saxo_payload_success(d),
             ),

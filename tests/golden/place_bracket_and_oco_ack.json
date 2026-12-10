@@ -1,0 +1,26 @@
+{
+  "bracket_ack": {
+    "ExternalReference": "coid-bracket-001",
+    "OrderId": "5008910",
+    "Orders": [
+      {
+        "OrderId": "5008911"
+      },
+      {
+        "OrderId": "5008912"
+      }
+    ]
+  },
+  "oco_ack": {
+    "Orders": [
+      {
+        "ExternalReference": "coid-oco-tp",
+        "OrderId": "5008920"
+      },
+      {
+        "ExternalReference": "coid-oco-sl",
+        "OrderId": "5008921"
+      }
+    ]
+  }
+}

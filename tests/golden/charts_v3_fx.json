@@ -1,0 +1,39 @@
+{
+  "ChartInfo": {
+    "DelayedByMinutes": 0,
+    "FirstSampleTime": "2026-12-09T14:00:00.000000Z",
+    "Horizon": 60
+  },
+  "Data": [
+    {
+      "CloseAsk": 1.0543,
+      "CloseBid": 1.0542,
+      "HighAsk": 1.0551,
+      "HighBid": 1.055,
+      "LowAsk": 1.0536,
+      "LowBid": 1.0535,
+      "OpenAsk": 1.0548,
+      "OpenBid": 1.0547,
+      "Time": "2026-12-09T14:00:00.000000Z"
+    },
+    {
+      "CloseAsk": 1.05456,
+      "CloseBid": 1.05448,
+      "HighAsk": 1.0549,
+      "HighBid": 1.0548,
+      "LowAsk": 1.0541,
+      "LowBid": 1.054,
+      "OpenAsk": 1.0543,
+      "OpenBid": 1.0542,
+      "Time": "2026-12-09T15:00:00.000000Z"
+    }
+  ],
+  "DisplayAndFormat": {
+    "Currency": "USD",
+    "Decimals": 4,
+    "Description": "Euro/US Dollar",
+    "Format": "AllowDecimalPips",
+    "Symbol": "EURUSD"
+  },
+  "DataVersion": 19
+}

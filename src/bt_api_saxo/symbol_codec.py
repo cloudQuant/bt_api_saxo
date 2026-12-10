@@ -65,6 +65,16 @@ FX_ASSET_TYPES: frozenset[str] = frozenset(
     }
 )
 
+_PRIMARY_SPOT_ASSET_TYPES: frozenset[str] = frozenset(
+    {
+        "Stock",
+        "Etf",
+        "Etc",
+        "Etn",
+        "FxSpot",
+    }
+)
+
 __all__ = [
     "FX_ASSET_TYPES",
     "SAXO_ASSET_TYPES",
@@ -162,7 +172,13 @@ class SaxoSymbolCodec(SymbolCodecPort):
         canon = f"{asset_type}:{uic}"
         clean_disp = str(display_symbol or "").strip().upper()
         if clean_disp:
-            self._display_map[clean_disp] = canon
+            existing = self._display_map.get(clean_disp)
+            existing_at = existing.split(":", 1)[0] if existing and ":" in existing else ""
+            if not (
+                existing_at in _PRIMARY_SPOT_ASSET_TYPES
+                and asset_type not in _PRIMARY_SPOT_ASSET_TYPES
+            ):
+                self._display_map[clean_disp] = canon
             if ":" in clean_disp:
                 ticker_only = clean_disp.split(":", 1)[0].strip()
                 if ticker_only:

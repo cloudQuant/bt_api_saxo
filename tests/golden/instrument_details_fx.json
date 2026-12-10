@@ -1,0 +1,63 @@
+{
+  "AmountDecimals": 2,
+  "AssetType": "FxSpot",
+  "CurrencyCode": "USD",
+  "DefaultAmount": 10000,
+  "DefaultSlippage": 0.0001,
+  "DefaultSlippageType": "Pips",
+  "Description": "Euro/US Dollar",
+  "Format": {
+    "Decimals": 4,
+    "Format": "AllowDecimalPips",
+    "OrderDecimals": 4
+  },
+  "FxForwardMaxForwardDate": "2027-12-10T00:00:00Z",
+  "FxForwardMinForwardDate": "2026-12-11T00:00:00Z",
+  "FxSpotDate": "2026-12-11T00:00:00Z",
+  "IncrementSize": 1000.0,
+  "IsComplex": false,
+  "IsOcoOrderSupported": true,
+  "IsTradable": true,
+  "LotSize": 1000.0,
+  "MinimumTradeSize": 1000.0,
+  "NonTradableReason": "None",
+  "PriceToContractFactor": 1.0,
+  "StandardAmounts": [
+    10000,
+    50000,
+    100000,
+    500000,
+    1000000
+  ],
+  "SupportedOrderTriggerPriceTypes": [
+    "TrailingStopTriggerBid",
+    "TrailingStopTriggerAsk",
+    "StopTriggerBid",
+    "StopTriggerAsk"
+  ],
+  "SupportedOrderTypes": [
+    "Market",
+    "Limit",
+    "Stop",
+    "StopIfBid",
+    "StopIfOffered",
+    "StopLimit",
+    "TrailingStop",
+    "TrailingStopIfBid",
+    "TrailingStopIfOffered"
+  ],
+  "Symbol": "EURUSD",
+  "TickSize": 0.00001,
+  "TickSizeLimitOrder": 0.00001,
+  "TickSizeStopOrder": 0.00001,
+  "TradableAs": [
+    "FxSpot",
+    "FxForwards",
+    "FxSwap"
+  ],
+  "TradableOn": [
+    "Ak8mN3pQrStUvWxYz12345=="
+  ],
+  "TradingStatus": "Tradable",
+  "Uic": 21
+}

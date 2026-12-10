@@ -1,0 +1,7 @@
+{
+  "access_token": "saxo_sim_access_token_sample_001",
+  "token_type": "Bearer",
+  "expires_in": 1200,
+  "refresh_token": "saxo_sim_refresh_token_sample_001",
+  "refresh_token_expires_in": 2400
+}

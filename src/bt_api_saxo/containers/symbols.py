@@ -119,6 +119,9 @@ class SaxoSymbolData(SymbolData):
         self.has_been_init_data = True
         return self
 
+    def get_price_tick(self) -> float | None:
+        return float(self.price_unit) if self.price_unit is not None else None
+
     def get_all_data(self) -> dict[str, Any]:
         data = dict(super().get_all_data())
         data["uic"] = self.uic

@@ -1,0 +1,102 @@
+{
+  "order_activities": {
+    "Data": [
+      {
+        "AccountId": "SIM-USD-001",
+        "ActivityTime": "2026-12-09T14:35:10.120000Z",
+        "Amount": 100.0,
+        "AssetType": "Stock",
+        "AveragePrice": 238.32,
+        "BuySell": "Buy",
+        "ClientId": "9901234",
+        "Commission": 1.5,
+        "DisplayAndFormat": {
+          "Currency": "USD",
+          "Decimals": 2,
+          "Description": "Apple Inc.",
+          "Symbol": "AAPL:xnas"
+        },
+        "Duration": {
+          "DurationType": "GoodTillCancel"
+        },
+        "ExecutionPrice": 238.32,
+        "ExternalReference": "coid-fill-001",
+        "FillAmount": 60.0,
+        "FilledAmount": 60.0,
+        "LogId": "900101",
+        "OrderId": "5008100",
+        "OrderRelation": "StandAlone",
+        "OrderType": "Limit",
+        "PositionId": "6001201",
+        "Price": 238.5,
+        "Status": "Fill",
+        "SubStatus": "Confirmed",
+        "Symbol": "AAPL:xnas",
+        "Uic": 211
+      },
+      {
+        "AccountId": "SIM-USD-001",
+        "ActivityTime": "2026-12-09T14:35:11.450000Z",
+        "Amount": 100.0,
+        "AssetType": "Stock",
+        "AveragePrice": 238.32,
+        "BuySell": "Buy",
+        "ClientId": "9901234",
+        "Commission": 1.5,
+        "DisplayAndFormat": {
+          "Currency": "USD",
+          "Decimals": 2,
+          "Description": "Apple Inc.",
+          "Symbol": "AAPL:xnas"
+        },
+        "ExecutionPrice": 238.32,
+        "ExternalReference": "coid-fill-001",
+        "FillAmount": 40.0,
+        "FilledAmount": 100.0,
+        "LogId": "900102",
+        "OrderId": "5008100",
+        "OrderRelation": "StandAlone",
+        "OrderType": "Limit",
+        "PositionId": "6001201",
+        "Price": 238.5,
+        "Status": "FinalFill",
+        "SubStatus": "Confirmed",
+        "Symbol": "AAPL:xnas",
+        "Uic": 211
+      }
+    ]
+  },
+  "errors": {
+    "http_400_model_state": {
+      "ErrorCode": "InvalidModelState",
+      "Message": "One or more properties of the request are invalid!",
+      "ModelState": {
+        "ExternalReference": [
+          "The field ExternalReference must be a string with a maximum length of 50."
+        ]
+      }
+    },
+    "http_200_root_error_info": {
+      "ErrorInfo": {
+        "ErrorCode": "WouldExceedMargin",
+        "Message": "Order would exceed available margin on account SIM-USD-001."
+      },
+      "ExternalReference": "coid-reject-margin"
+    },
+    "http_200_child_order_error_info": {
+      "OrderId": "5009100",
+      "Orders": [
+        {
+          "ErrorInfo": {
+            "ErrorCode": "IllegalPrice",
+            "Message": "Take-profit limit price is on wrong side of market."
+          }
+        }
+      ]
+    },
+    "oauth_invalid_grant": {
+      "error": "invalid_grant",
+      "error_description": "Authorization code or PKCE code_verifier is invalid or expired."
+    }
+  }
+}

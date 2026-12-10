@@ -1,0 +1,82 @@
+{
+  "AssetType": "Stock",
+  "DisplayAndFormat": {
+    "Currency": "USD",
+    "Decimals": 2,
+    "Description": "Apple Inc.",
+    "Format": "Normal",
+    "OrderDecimals": 2,
+    "Symbol": "AAPL:xnas"
+  },
+  "InstrumentPriceDetails": {
+    "IsMarketOpen": true,
+    "ShortTradeDisabled": false,
+    "ValueDate": "2026-12-11T00:00:00Z"
+  },
+  "LastUpdated": "2026-12-09T15:30:12.451000Z",
+  "MarketDepth": {
+    "Ask": [
+      242.55,
+      242.56,
+      242.58
+    ],
+    "AskOrders": [
+      4,
+      7,
+      11
+    ],
+    "AskSize": [
+      300.0,
+      500.0,
+      800.0
+    ],
+    "Bid": [
+      242.5,
+      242.49,
+      242.47
+    ],
+    "BidOrders": [
+      5,
+      8,
+      12
+    ],
+    "BidSize": [
+      400.0,
+      600.0,
+      900.0
+    ],
+    "NoOfBids": 3,
+    "NoOfOffers": 3,
+    "UsingOrders": true
+  },
+  "PriceInfo": {
+    "High": 244.1,
+    "Low": 240.8,
+    "NetChange": 1.75,
+    "PercentChange": 0.73
+  },
+  "PriceInfoDetails": {
+    "AskSize": 300.0,
+    "BidSize": 400.0,
+    "LastClose": 240.77,
+    "LastTraded": 242.52,
+    "LastTradedSize": 100.0,
+    "Open": 241.1,
+    "Volume": 31845200.0
+  },
+  "PriceSource": "NASDAQ",
+  "Quote": {
+    "Amount": 100,
+    "Ask": 242.55,
+    "Bid": 242.5,
+    "DelayedByMinutes": 0,
+    "ErrorCode": "None",
+    "MarketState": "Open",
+    "Mid": 242.525,
+    "PriceSource": "NASDAQ",
+    "PriceSourceType": "Exchange",
+    "PriceTypeAsk": "Tradable",
+    "PriceTypeBid": "Tradable"
+  },
+  "Uic": 211
+}

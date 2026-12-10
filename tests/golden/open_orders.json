@@ -1,0 +1,91 @@
+{
+  "Data": [
+    {
+      "AccountId": "SIM-USD-001",
+      "AccountKey": "Ak8mN3pQrStUvWxYz12345==",
+      "Amount": 10.0,
+      "AssetType": "Stock",
+      "BuySell": "Buy",
+      "CalculationReliability": "Ok",
+      "ClientId": "9901234",
+      "ClientKey": "Cf4xZ9kLmNpQ2rStUvWxYz==",
+      "CurrentPrice": 242.52,
+      "DisplayAndFormat": {
+        "Currency": "USD",
+        "Decimals": 2,
+        "Description": "Apple Inc.",
+        "Format": "Normal",
+        "Symbol": "AAPL:xnas"
+      },
+      "Duration": {
+        "DurationType": "GoodTillCancel"
+      },
+      "Exchange": {
+        "Description": "NASDAQ - All Markets",
+        "ExchangeId": "NASDAQ",
+        "IsOpen": true
+      },
+      "ExternalReference": "coid-aapl-001",
+      "FilledAmount": 0.0,
+      "MarketState": "Open",
+      "MarketValue": 2400.0,
+      "NonTradableReason": "None",
+      "OpenOrderType": "Limit",
+      "OrderAmountType": "Quantity",
+      "OrderId": "5008901",
+      "OrderRelation": "StandAlone",
+      "OrderTime": "2026-12-09T15:10:00.250000Z",
+      "Price": 240.0,
+      "RelatedOpenOrders": [],
+      "Status": "Working",
+      "Uic": 211
+    },
+    {
+      "AccountId": "SIM-USD-001",
+      "AccountKey": "Ak8mN3pQrStUvWxYz12345==",
+      "Amount": 25.0,
+      "AssetType": "Stock",
+      "BuySell": "Sell",
+      "ClientId": "9901234",
+      "ClientKey": "Cf4xZ9kLmNpQ2rStUvWxYz==",
+      "CurrentPrice": 242.52,
+      "Duration": {
+        "DurationType": "GoodTillCancel"
+      },
+      "ExternalReference": "coid-aapl-stoplimit",
+      "FilledAmount": 0.0,
+      "OpenOrderType": "StopLimit",
+      "OrderId": "5008902",
+      "OrderRelation": "StandAlone",
+      "OrderTime": "2026-12-09T15:12:00.125000Z",
+      "Price": 238.5,
+      "Status": "Working",
+      "StopLimitPrice": 238.0,
+      "Uic": 211
+    },
+    {
+      "AccountId": "SIM-USD-001",
+      "AccountKey": "Ak8mN3pQrStUvWxYz12345==",
+      "Amount": 10000.0,
+      "AssetType": "FxSpot",
+      "BuySell": "Sell",
+      "ClientId": "9901234",
+      "ClientKey": "Cf4xZ9kLmNpQ2rStUvWxYz==",
+      "CurrentPrice": 1.05452,
+      "Duration": {
+        "DurationType": "GoodTillCancel"
+      },
+      "ExternalReference": "coid-fx-trail",
+      "FilledAmount": 0.0,
+      "OpenOrderType": "TrailingStopIfTraded",
+      "OrderId": "5008903",
+      "OrderRelation": "IfDoneSlaveOco",
+      "OrderTime": "2026-12-09T15:15:00.000000Z",
+      "Price": 1.051,
+      "Status": "Working",
+      "TrailingStopDistanceToMarket": 0.0035,
+      "TrailingStopStep": 0.0005,
+      "Uic": 21
+    }
+  ]
+}

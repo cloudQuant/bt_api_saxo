@@ -1,0 +1,33 @@
+{
+  "Data": [
+    {
+      "AccountGroupKey": "Ag8mN3pQrStUvWxYz12345==",
+      "AccountId": "SIM-USD-001",
+      "AccountKey": "Ak8mN3pQrStUvWxYz12345==",
+      "AccountSubType": "None",
+      "AccountType": "Normal",
+      "Active": true,
+      "CanUseCashPositionsAsMarginCollateral": true,
+      "CfdBorrowingCostsActive": false,
+      "ClientId": "9901234",
+      "ClientKey": "Cf4xZ9kLmNpQ2rStUvWxYz==",
+      "CreationDate": "2026-01-15T08:00:00Z",
+      "Currency": "USD",
+      "CurrencyDecimals": 2,
+      "DirectMarketAccess": true,
+      "IndividualMargining": false,
+      "IsCurrencyConversionAtSettlementTime": true,
+      "IsMarginTradingAllowed": true,
+      "IsShareable": false,
+      "IsTrialAccount": true,
+      "LegalAssetTypes": [
+        "Stock",
+        "Etf",
+        "CfdOnStock",
+        "FxSpot",
+        "FxForwards"
+      ],
+      "ManagementType": "Client"
+    }
+  ]
+}

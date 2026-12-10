@@ -138,6 +138,11 @@ class SaxoBarData(BarData):
         self.asset_type = asset_type
         self.local_update_time = time.time()
         self.bar_data: Any = isolated if has_been_json_encoded else None
+        self._dec_open: Decimal = Decimal("0")
+        self._dec_high: Decimal = Decimal("0")
+        self._dec_low: Decimal = Decimal("0")
+        self._dec_close: Decimal = Decimal("0")
+        self._dec_volume: Decimal = Decimal("0")
         self.has_been_init_data = False
 
     def init_data(self) -> SaxoBarData:
@@ -153,6 +158,11 @@ class SaxoBarData(BarData):
         if parsed is not None:
             o_px, h_px, l_px, c_px, vol = parsed
             ts = parse_epoch_seconds(sample.get("Time"))
+            self._dec_open = o_px
+            self._dec_high = h_px
+            self._dec_low = l_px
+            self._dec_close = c_px
+            self._dec_volume = vol
             self.server_time = ts
             self.open_time = ts
             self.close_time = ts
@@ -165,3 +175,13 @@ class SaxoBarData(BarData):
             self.bar_status = True
         self.has_been_init_data = True
         return self
+
+    def extract_decimals(self) -> dict[str, Decimal]:
+        self._ensure_init()
+        return {
+            "open": self._dec_open,
+            "high": self._dec_high,
+            "low": self._dec_low,
+            "close": self._dec_close,
+            "volume": self._dec_volume,
+        }

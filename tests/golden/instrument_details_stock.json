@@ -1,0 +1,80 @@
+{
+  "AffiliateInfoRequired": false,
+  "AmountDecimals": 0,
+  "AssetType": "Stock",
+  "CurrencyCode": "USD",
+  "DefaultAmount": 10,
+  "DefaultSlippage": 0.05,
+  "DefaultSlippageType": "Percentage",
+  "Description": "Apple Inc.",
+  "Exchange": {
+    "CountryCode": "US",
+    "ExchangeId": "NASDAQ",
+    "Name": "NASDAQ - All Markets",
+    "TimeZoneId": "Eastern Standard Time"
+  },
+  "Format": {
+    "Decimals": 2,
+    "OrderDecimals": 2
+  },
+  "IncrementSize": 1.0,
+  "IsBarrierEqualsStrike": false,
+  "IsComplex": false,
+  "IsExtendedTradingHoursEnabled": true,
+  "IsOcoOrderSupported": true,
+  "IsPeaEligible": false,
+  "IspeaSmeEligible": false,
+  "IsRedemptionByAmounts": false,
+  "IsSwitchBySameCurrency": false,
+  "IsTradable": true,
+  "LotSize": 1.0,
+  "LotSizeType": "NotUsed",
+  "MinimumLotSize": 1.0,
+  "MinimumTradeSize": 1.0,
+  "NonTradableReason": "None",
+  "OrderDistances": {
+    "EntryDefaultDistance": 0.5,
+    "EntryDefaultDistanceType": "Percentage",
+    "LimitDefaultDistance": 2.0,
+    "LimitDefaultDistanceType": "Percentage",
+    "StopLimitDefaultDistance": 1.0,
+    "StopLimitDefaultDistanceType": "Percentage",
+    "StopLossDefaultDistance": 2.0,
+    "StopLossDefaultDistanceType": "Percentage",
+    "StopLossDefaultEnabled": false,
+    "StopLossDefaultOrderType": "Stop",
+    "TakeProfitDefaultDistance": 2.0,
+    "TakeProfitDefaultDistanceType": "Percentage",
+    "TakeProfitDefaultEnabled": false
+  },
+  "PriceToContractFactor": 1.0,
+  "PrimaryListing": 211,
+  "RelatedInstruments": [],
+  "StandardAmounts": [
+    10,
+    50,
+    100,
+    500
+  ],
+  "SupportedOrderTriggerPriceTypes": [],
+  "SupportedOrderTypes": [
+    "Market",
+    "Limit",
+    "StopIfTraded",
+    "StopLimit",
+    "TrailingStopIfTraded"
+  ],
+  "SupportedStrategies": [],
+  "Symbol": "AAPL:xnas",
+  "TickSize": 0.01,
+  "TradableAs": [
+    "Stock",
+    "CfdOnStock"
+  ],
+  "TradableOn": [
+    "Ak8mN3pQrStUvWxYz12345=="
+  ],
+  "TradingSignals": "Allowed",
+  "TradingStatus": "Tradable",
+  "Uic": 211
+}

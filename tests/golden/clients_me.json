@@ -1,0 +1,18 @@
+{
+  "ClientId": "9901234",
+  "ClientKey": "Cf4xZ9kLmNpQ2rStUvWxYz==",
+  "DefaultAccountId": "SIM-USD-001",
+  "DefaultAccountKey": "Ak8mN3pQrStUvWxYz12345==",
+  "DefaultCurrency": "USD",
+  "IsMarginTradingAllowed": true,
+  "LegalAssetTypes": [
+    "Stock",
+    "Etf",
+    "CfdOnStock",
+    "FxSpot",
+    "FxForwards"
+  ],
+  "Name": "Sanitized Simulation Client",
+  "PositionNettingMode": "EndOfDay",
+  "PositionNettingProfile": "RealTime"
+}

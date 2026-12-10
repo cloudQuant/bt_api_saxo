@@ -97,11 +97,11 @@ def redact_saxo_sensitive_data(
     binding: CredentialBinding | None = None,
 ) -> str:
     """Scrub Bearer tokens, Basic credentials, PKCE verifiers, and secret slot values."""
-    redacted = redact_sensitive_text(str(text or ""), binding)
+    redacted = str(text or "")
     redacted = _BEARER_HEADER_RE.sub(r"\1***REDACTED***", redacted)
     redacted = _BASIC_HEADER_RE.sub(r"\1***REDACTED***", redacted)
     redacted = _TOKEN_KV_RE.sub(r"\1***REDACTED***", redacted)
-    return redacted
+    return redact_sensitive_text(redacted, binding)
 
 
 def _format_model_state(model_state: Any) -> str:
